@@ -7,7 +7,7 @@
 **Professional ID card design & batch printing — a fully offline Windows desktop application.**
 
 [![Downloads](https://img.shields.io/github/v/release/theprabir/id-stack-web?label=download&color=0078D4)](https://github.com/theprabir/id-stack-web/releases/latest)
-[![Version](https://img.shields.io/badge/version-0.7.7-6366f1)](https://github.com/theprabir/id-stack-web/blob/main/CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.8-6366f1)](https://github.com/theprabir/id-stack-web/blob/main/CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-22c55e)](LICENSE)
 
 [**⬇️ Download for Windows**](https://github.com/theprabir/id-stack-web/releases/latest) · [**📖 Changelog**](CHANGELOG.md) · [**🐛 Report an issue**](https://github.com/theprabir/id-stack-web/issues)
@@ -23,10 +23,10 @@ Installs once. Runs offline. No backend, no account — your data never leaves y
 ### 🧩 PSD Workflow (the core)
 - 📥 **PSD import** — layered Photoshop files via ag-psd; layer tree flattened per side with rasters + composite preview
 - ✍️ **True text geometry** — placeholder text honours the PSD's real text box (box text wraps at the authored width, point text never width-wraps), engine transform origin, auto-leading (120 %), per-paragraph justification and the engine character stroke
-- 🔤 **Exact font identity** — embedded PostScript names coalesced from the deduplicated engine data, matched against uploaded/bundled fonts (binary name-table aliases), preloaded via `document.fonts.load`; unmatched names fall back through humanised candidates (`ArialNarrow` → "Arial Narrow" → "Arial") instead of generic sans-serif
-- 🕉️ **Legacy (Akruti/Odia) font support** — uploaded fonts register under their **real internal name** parsed from the font's name table (never the file name), a strict `FontFace` guard awaits loading before every `fillText` (no fallback flicker), and PDFs embed the raw uploaded buffer — legacy-encoded Odia/Devanagari prints correctly on any device
-- 🪞 **Full typographic mirror** — engine Horizontal/Vertical Scale, baseline shift, ALL CAPS/small caps, strikethrough, tracking, leading, gradient overlay fills, strokes, shadows and glows mapped verbatim onto substituted text
-- 📏 **Wrap-first text fitting** — multi-line fields wrap naturally within their authored line capacity (the box height is the line budget); overflow compression converges with wrapping (earlier lines absorb the words compression makes room for) and never drops below the 0.65 readability floor — no one-line barcodes, no orphaned words
+- 🔤 **Exact installed-font identity** — Windows installed fonts are discovered through DirectWrite (no manual upload needed). Each PSD layer matches an exact family, style and face by internal font names and real weight/style metadata. Font Manager shows the internal font name and style, never the file name. A missing face blocks data output instead of silently using another font.
+- 🕉️ **Legacy (Akruti/Odia) font support** — master families such as `AkrutiOriBhuban` keep the PSD's selected style (Regular or Bold). Odia runs paint as shaped runs, including when tracking is enabled, so conjuncts and vowel signs stay intact.
+- 🪞 **PSD-authoritative typography** — font size, weight, colour, alignment, transforms, fills, strokes, shadows and glows come from the PSD engine data, not from guessed pixels. Design preview uses the untouched PSD rasters.
+- 📏 **Horizontal-only text fitting** — box text wraps only within its authored line budget. Any remaining overflow is compressed horizontally until it fits the text box; font size, height, leading and alignment do not change. Point text does not auto-compress.
 - 🖼️ **Faithful photo placeholders** — centre-cropped, with the layer's original shadow/stroke/overlay/mask styling
 
 ### 📊 Data & Batch

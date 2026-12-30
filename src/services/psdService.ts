@@ -425,7 +425,7 @@ function buildTextStyleOracle(
  * autoLeading=true; the REAL line spacing is 1.2 × font size (Photoshop's
  * 120 % auto-leading), never the sentinel value.
  */
-function extractText(text: LayerTextData, dpi: number, layer: Layer): PsdLayerInfo['text'] {
+function extractText(text: LayerTextData, dpi: number, _layer: Layer): PsdLayerInfo['text'] {
   // ag-psd DEDUPLICATES engine data: every property shared by ALL style runs
   // is hoisted into text.style and DELETED from the per-run styles. The runs
   // therefore never stand alone — every property is coalesced with the
@@ -499,27 +499,12 @@ function extractText(text: LayerTextData, dpi: number, layer: Layer): PsdLayerIn
   // (size, weight, slant, colour, ink position) and store it on the layer.
   // drawTextLayer applies the oracle VERBATIM — substituted text uses the
   // original style and geometry; it is never re-derived per string.
-  const oracle = buildTextStyleOracle(
-    layer,
-    fontName ?? 'sans-serif',
-    layer.left ?? 0,
-    layer.top ?? 0,
-    dpi
-  );
-  // v0.6.10 ORACLE SIZE GUARD: a wrapped sample (a single-line string
-  // Photoshop visually wrapped inside its text box) historically inflated
-  // the calibrated size by the line count — every substituted value then
-  // rendered as giant italic glyphs. The calibrated size must stay within a
-  // sane factor of the engine size (which is unit-normalised design px);
-  // outside the band the ENGINE value wins. 1.6× is far above legitimate
-  // browser-vs-Photoshop metric differences but far below the ≥2× a second
-  // text line produces.
-  if (oracle && engineFontSizePx !== undefined && engineFontSizePx > 0) {
-    const ratio = oracle.fontSize / engineFontSizePx;
-    if (ratio > 1.6 || ratio < 0.5) {
-      oracle.fontSize = engineFontSizePx;
-    }
-  } // Engine Horizontal/Vertical Scale (Photoshop character panel). UNIT
+  // v0.7.8: PSD engine data is authoritative. The old raster "oracle"
+  // calibrated size/weight/colour from fallback glyphs before fonts loaded.
+  // It is retained only as a diagnostic function and never changes a layer.
+  void buildTextStyleOracle;
+  const oracle: PsdTextStyleOracle | undefined = undefined;
+  // Engine Horizontal/Vertical Scale (Photoshop character panel). UNIT
   // CONTRACT: ag-psd reports these as FRACTIONS — 1 = 100 % (verified: every
   // real PSD stores 1 on untouched text; 0.5 = 50 % squish). Treating them
   // as percent (÷100) squished every substituted glyph to 1 % width — the
@@ -605,16 +590,15 @@ function extractText(text: LayerTextData, dpi: number, layer: Layer): PsdLayerIn
 
   return {
     content: text.text,
-    fontSize: oracle?.fontSize ?? engineFontSizePx,
+    fontSize: engineFontSizePx,
     fontFamily: postScriptName,
     postScriptName,
     fontWeight: deriveFontWeight(postScriptName, engineBold),
-    color: oracle?.color ?? (color || undefined),
-    // Vetoed oracle (engine-upright claim overridden the ink match): the
-    // engine's own weight claim wins too — the ink vote is unreliable when
-    // it contradicts the engine data that produced the raster.
-    bold: oracle?.vetoItalic === true ? engineBold : (oracle?.bold ?? engineBold),
-    italic: oracle?.italic ?? engineItalic,
+    color: color || undefined,
+    bold: engineBold,
+    italic: engineItalic,
+    fauxBold: firstStyle?.fauxBold === true,
+    fauxItalic: firstStyle?.fauxItalic === true,
     oracle,
     justification: layerJustification,
     paragraphJustifications: hasParagraphRuns ? paragraphJustifications : undefined,

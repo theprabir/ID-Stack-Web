@@ -162,6 +162,10 @@ export interface PsdLayerInfo {
     color?: string;
     bold?: boolean;
     italic?: boolean;
+    /** True when the PSD enables synthetic bold on the selected face */
+    fauxBold?: boolean;
+    /** True when the PSD enables synthetic italic on the selected face */
+    fauxItalic?: boolean;
     underline?: boolean;
     /** Tracking in DESIGN px per gap (engine tracking = thousandths of em) */
     tracking?: number;

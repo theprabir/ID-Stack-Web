@@ -697,7 +697,7 @@ describe('placeholder text is never clipped (v0.6.4)', () => {
         { from: 1, to: 2, color: '#0000ff' },
       ],
     });
-    const canvas = await compositeDesign(design, previewOptions());
+    const canvas = await compositeDesign(design, options({ Name: 'AB' }));
     const textFills = collectTextFills(canvas);
     expect(textFills.length).toBeGreaterThanOrEqual(2);
     const colours = new Set(textFills.map((fill) => fill.color.toLowerCase()));
@@ -766,12 +766,10 @@ describe('hybrid text fitting + horizontal compression (v0.6.8)', () => {
     const box = await inkBoxOf(design, { Name: 'Alice Johnson Engineering Department' });
     // Exactly TWO lines (ink height ≈ 2 × 60 leading − gap), NOT four:
     expect(box.bottom - box.top).toBeLessThanOrEqual(115);
-    // Converged layout: "Alice Johnson" (78 px natural) pulled onto line 1,
-    // "Engineering Department" (132 px) on line 2 at the 0.65 floor →
-    // widest painted ≈ 132 × 0.65 ≈ 86 px — wider than the 60 px box
-    // (floor protrusion) but far from the 180 px un-converged pile-up.
-    expect(box.right - box.left).toBeGreaterThanOrEqual(80);
-    expect(box.right - box.left).toBeLessThanOrEqual(95);
+    // v0.7.8: no readability floor. The widest line compresses until it fits
+    // the 60 px box; no floor protrusion is allowed.
+    expect(box.right - box.left).toBeGreaterThanOrEqual(55);
+    expect(box.right - box.left).toBeLessThanOrEqual(63);
   });
 
   it('a breakable address wraps to exactly its authored capacity with mild floor-safe compression', async () => {
@@ -815,7 +813,7 @@ describe('hybrid text fitting + horizontal compression (v0.6.8)', () => {
     expect(box.right - box.left).toBeLessThanOrEqual(122);
   });
 
-  it('a multi-line placeholder NEVER compresses below the 0.65 readability floor', async () => {
+  it('a multi-line placeholder compresses fully to its authored box width', async () => {
     // Two-line box, 60 unbreakable chars: line 1 takes 10 x's (60 px), the
     // remaining 50 pile onto the authored second line (300 px natural). The
     // floor clamps the paint at 0.65 × 300 = 195 px, NOT 0.05-crushed.
@@ -831,7 +829,8 @@ describe('hybrid text fitting + horizontal compression (v0.6.8)', () => {
     const box = await inkBoxOf(design, { Name: 'x'.repeat(60) });
     // Exactly the authored two lines (clamped at the card's visible area):
     expect(box.bottom - box.top).toBeLessThanOrEqual(115);
-    expect(box.right - box.left).toBeGreaterThanOrEqual(190); // ≥ 0.65 × 300 − tolerance
+    expect(box.right - box.left).toBeGreaterThanOrEqual(55);
+    expect(box.right - box.left).toBeLessThanOrEqual(63);
   });
 
   it('the authored capacity caps wrapping even when the card has free space below', async () => {
@@ -847,11 +846,10 @@ describe('hybrid text fitting + horizontal compression (v0.6.8)', () => {
       leading: 60,
     });
     const box = await inkBoxOf(design, { Name: 'Alice Internationalization' });
-    // Two lines only; the "Internationalization" token (120 px natural)
-    // is floor-compressed to 0.65 × 120 = 78 px.
+    // Two lines only; the value compresses horizontally to the 60 px box.
     expect(box.bottom - box.top).toBeLessThanOrEqual(115);
-    expect(box.right - box.left).toBeGreaterThanOrEqual(75);
-    expect(box.right - box.left).toBeLessThanOrEqual(82);
+    expect(box.right - box.left).toBeGreaterThanOrEqual(55);
+    expect(box.right - box.left).toBeLessThanOrEqual(63);
   });
 
   it('a multi-line field uses its authored lines before granting extras', async () => {
@@ -890,14 +888,13 @@ describe('hybrid text fitting + horizontal compression (v0.6.8)', () => {
     expect(box.left).toBe(266);
   });
 
-  it('point text compresses to the origin→card-edge zone (never past the card)', async () => {
+  it('point text never auto-compresses (no text box, no width fit)', async () => {
     const design = designWithTextLayer({ content: 'ID' });
-    // Origin 270, card 638, margin 4 → allowed 364. 60 chars ×6 = 360 fits;
-    // 70 chars ×6 = 420 > 364 → ratio ≈ 0.867, width ≈ 364.
+    // Point text has no authored box. It keeps 100 % width and is clipped
+    // only by the card canvas itself, never squished to a card-edge zone.
     const box = await inkBoxOf(design, { Name: 'x'.repeat(70) });
     expect(box.left).toBe(270);
-    expect(box.right).toBeLessThanOrEqual(636); // 638 − 4 margin
-    expect(box.right - box.left).toBeGreaterThanOrEqual(360);
+    expect(box.right).toBe(637); // reaches the card edge at 100 % width
   });
 
   it('explicit newlines in the VALUE still break lines (never squished across)', async () => {
@@ -932,10 +929,10 @@ describe('hybrid text fitting + horizontal compression (v0.6.8)', () => {
       originY: 511.47,
       leading: 60,
     });
-    // No data row → the SAMPLE is drawn as authored: full natural
-    // 90 px width, overflowing the box (the design canvas is the only clip).
+    // No data row → the untouched PSD raster is the design preview. This
+    // fixture has no raster, so no replacement text is painted at all.
     const previewBox = await inkBoxOf(design, null);
-    expect(previewBox.right - previewBox.left).toBeGreaterThanOrEqual(88);
+    expect(previewBox.count).toBe(0);
     // A long SUBSTITUTED value compresses to the 60 px zone instead.
     const substitutedBox = await inkBoxOf(design, { Name: 'Internationalization' });
     expect(substitutedBox.right - substitutedBox.left).toBeLessThanOrEqual(63);
@@ -1035,10 +1032,10 @@ describe('missing data renders blank — no sample substitution (v0.7.2)', () =>
     expect(collectTextFills(canvas).length).toBe(0);
   });
 
-  it('the pure design preview (row = null) still draws the PSD sample', async () => {
+  it('the pure design preview (row = null) uses the original PSD raster, not re-rendered text', async () => {
     const design = designWithTextLayer({ content: 'AB' });
     const canvas = await compositeDesign(design, previewOptions());
-    expect(collectTextFills(canvas).length).toBeGreaterThan(0);
+    expect(collectTextFills(canvas).length).toBe(0);
   });
 });
 

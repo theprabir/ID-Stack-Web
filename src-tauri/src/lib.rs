@@ -1,4 +1,5 @@
 use tauri::Manager;
+use std::sync::{Mutex, OnceLock};
 
 /// Windows sleep-state flags. `ES_CONTINUOUS` keeps the requested state until
 /// it is cleared again, `ES_SYSTEM_REQUIRED` stops the machine from sleeping.
@@ -21,6 +22,230 @@ const MAX_LOG_READ_BYTES: usize = 1_500_000;
 struct LogFileEntry {
   name: String,
   contents: String,
+}
+
+/// One installed font face reported by DirectWrite.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct InstalledFontRecord {
+  path: String,
+  face_index: u32,
+  family: String,
+  style: String,
+  full_name: String,
+  postscript_name: String,
+  weight: u32,
+  stretch: u32,
+  italic: bool,
+}
+
+/// Read the first string (prefer English) from a DirectWrite localized list.
+#[cfg(windows)]
+fn dwrite_first_string(
+  strings: &windows::Win32::Graphics::DirectWrite::IDWriteLocalizedStrings,
+) -> String {
+  use windows::core::BOOL;
+  unsafe {
+    if strings.GetCount() == 0 {
+      return String::new();
+    }
+    let mut index = 0u32;
+    let mut exists = BOOL(0);
+    let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
+    let _ = strings.FindLocaleName(
+      windows::core::PCWSTR(locale.as_ptr()),
+      &mut index,
+      &mut exists,
+    );
+    if !exists.as_bool() {
+      index = 0;
+    }
+    let length = strings.GetStringLength(index).unwrap_or(0) as usize;
+    if length == 0 {
+      return String::new();
+    }
+    let mut buffer = vec![0u16; length + 1];
+    if strings.GetString(index, &mut buffer).is_err() {
+      return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..length])
+  }
+}
+
+/// Read one informational string from a DirectWrite font face.
+#[cfg(windows)]
+fn dwrite_info_string(
+  font: &windows::Win32::Graphics::DirectWrite::IDWriteFont,
+  id: windows::Win32::Graphics::DirectWrite::DWRITE_INFORMATIONAL_STRING_ID,
+) -> String {
+  use windows::Win32::Graphics::DirectWrite::IDWriteLocalizedStrings;
+  use windows::core::BOOL;
+  unsafe {
+    let mut strings: Option<IDWriteLocalizedStrings> = None;
+    let mut exists = BOOL(0);
+    let _ = font.GetInformationalStrings(id, &mut strings, &mut exists);
+    match strings {
+      Some(values) => dwrite_first_string(&values),
+      None => String::new(),
+    }
+  }
+}
+
+/// Enumerate every locally installed font face through DirectWrite. This sees
+/// system fonts, per-user fonts and faces inside TTC collections. No font
+/// bytes are copied: the frontend reads a face on demand by path and index.
+#[cfg(windows)]
+fn enumerate_installed_fonts() -> Result<Vec<InstalledFontRecord>, String> {
+  use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_INFORMATIONAL_STRING_FULL_NAME,
+    DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME,
+    DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_FAMILY_NAMES,
+    DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_SUBFAMILY_NAMES, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_OBLIQUE, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteFontFace3, IDWriteLocalFontFileLoader,
+  };
+  use windows::core::Interface;
+  unsafe {
+    let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+      .map_err(|error| format!("DirectWrite factory failed: {error}"))?;
+    let mut collection: Option<IDWriteFontCollection> = None;
+    factory
+      .GetSystemFontCollection(&mut collection, false)
+      .map_err(|error| format!("Installed font collection failed: {error}"))?;
+    let collection = collection.ok_or_else(|| "Installed font collection is empty".to_string())?;
+    let family_count = collection.GetFontFamilyCount();
+    let mut records = Vec::new();
+    for family_index in 0..family_count {
+      let Ok(family) = collection.GetFontFamily(family_index) else {
+        continue;
+      };
+      let fallback_family = family
+        .GetFamilyNames()
+        .map(|names| dwrite_first_string(&names))
+        .unwrap_or_default();
+      let font_count = family.GetFontCount();
+      for font_index in 0..font_count {
+        let Ok(font) = family.GetFont(font_index) else {
+          continue;
+        };
+        let Ok(face) = font.CreateFontFace() else {
+          continue;
+        };
+        let Ok(face3) = face.cast::<IDWriteFontFace3>() else {
+          continue;
+        };
+        let Ok(reference) = face3.GetFontFaceReference() else {
+          continue;
+        };
+        let Ok(font_file) = reference.GetFontFile() else {
+          continue;
+        };
+        let Ok(loader) = font_file.GetLoader() else {
+          continue;
+        };
+        let Ok(local_loader) = loader.cast::<IDWriteLocalFontFileLoader>() else {
+          continue;
+        };
+        let mut key_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut key_size = 0u32;
+        if font_file
+          .GetReferenceKey(&mut key_ptr, &mut key_size)
+          .is_err()
+          || key_ptr.is_null()
+        {
+          continue;
+        }
+        let Ok(path_length) = local_loader.GetFilePathLengthFromKey(key_ptr, key_size) else {
+          continue;
+        };
+        let mut path_buffer = vec![0u16; path_length as usize + 1];
+        if local_loader
+          .GetFilePathFromKey(key_ptr, key_size, &mut path_buffer)
+          .is_err()
+        {
+          continue;
+        }
+        let path = String::from_utf16_lossy(
+          &path_buffer[..path_length as usize],
+        );
+        let typographic_family =
+          dwrite_info_string(&font, DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_FAMILY_NAMES);
+        let typographic_style =
+          dwrite_info_string(&font, DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_SUBFAMILY_NAMES);
+        let family_name = if typographic_family.is_empty() {
+          fallback_family.clone()
+        } else {
+          typographic_family
+        };
+        let style_name = if typographic_style.is_empty() {
+          font.GetFaceNames()
+            .map(|names| dwrite_first_string(&names))
+            .unwrap_or_default()
+        } else {
+          typographic_style
+        };
+        let style = font.GetStyle();
+        records.push(InstalledFontRecord {
+          path,
+          face_index: face.GetIndex(),
+          family: family_name,
+          style: style_name,
+          full_name: dwrite_info_string(&font, DWRITE_INFORMATIONAL_STRING_FULL_NAME),
+          postscript_name: dwrite_info_string(&font, DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME),
+          weight: font.GetWeight().0 as u32,
+          stretch: font.GetStretch().0 as u32,
+          italic: style == DWRITE_FONT_STYLE_ITALIC || style == DWRITE_FONT_STYLE_OBLIQUE,
+        });
+      }
+    }
+    Ok(records)
+  }
+}
+
+/// Last DirectWrite catalog. `read_installed_font` accepts paths only from
+/// this list, so the frontend cannot use the command to read arbitrary files.
+static INSTALLED_FONTS: OnceLock<Mutex<Vec<InstalledFontRecord>>> = OnceLock::new();
+
+/// List all installed font faces (metadata only).
+#[tauri::command]
+fn list_installed_fonts() -> Result<Vec<InstalledFontRecord>, String> {
+  #[cfg(windows)]
+  {
+    let records = enumerate_installed_fonts()?;
+    let cache = INSTALLED_FONTS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = cache.lock() {
+      *guard = records.clone();
+    }
+    Ok(records)
+  }
+  #[cfg(not(windows))]
+  {
+    Ok(Vec::new())
+  }
+}
+
+/// Read an installed font file on demand and return raw bytes (no JSON array
+/// expansion). Paths come only from the DirectWrite catalog.
+#[tauri::command]
+fn read_installed_font(
+  app: tauri::AppHandle,
+  path: String,
+) -> Result<tauri::ipc::Response, String> {
+  let _ = app;
+  let cache = INSTALLED_FONTS.get_or_init(|| Mutex::new(Vec::new()));
+  let catalog = cache
+    .lock()
+    .map_err(|_| "Font catalog is unavailable".to_string())?;
+  let normalized = path.replace('/', "\\").to_lowercase();
+  if !catalog
+    .iter()
+    .any(|entry| entry.path.replace('/', "\\").to_lowercase() == normalized)
+  {
+    return Err("The requested file is not in the installed font catalog".into());
+  }
+  drop(catalog);
+  let bytes = std::fs::read(&path).map_err(|error| format!("Could not read font file: {error}"))?;
+  Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Grant the webview write access to exactly one file the user picked in the
@@ -171,7 +396,9 @@ pub fn run() {
       set_batch_active,
       log_message,
       log_directory,
-      read_log_files
+      read_log_files,
+      list_installed_fonts,
+      read_installed_font
     ])
     .setup(|app| {
       // Safety net for the hidden main window: if the frontend never calls

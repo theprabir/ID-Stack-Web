@@ -12,6 +12,7 @@ import JSZip from 'jszip';
 const recorded = vi.hoisted(() => ({ photos: [] as unknown[] }));
 
 vi.mock('@/services/psdCompositeService', () => ({
+  preflightDesignFonts: async () => [],
   compositeDesign: async (
     _design: unknown,
     options: { getPhoto: () => unknown }

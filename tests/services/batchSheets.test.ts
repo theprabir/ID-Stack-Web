@@ -19,6 +19,7 @@ const fake = vi.hoisted(() => ({
 
 vi.mock('@/services/psdCompositeService', () => ({
   compositeDesign: async () => ({ width: 650, height: 1028 }),
+  preflightDesignFonts: async () => [],
 }));
 
 vi.mock('@/services/impositionService', () => ({

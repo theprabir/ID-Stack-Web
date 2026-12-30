@@ -51,7 +51,10 @@ export async function parseExcelFile(file: File): Promise<ExcelData> {
   const buffer = await file.arrayBuffer();
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(buffer, { type: 'array' });
+    // raw: true keeps CSV date-like text (for example 11/9/2001) exactly as
+    // written. Without it SheetJS turns that cell into a Date and truncates
+    // the year to two digits.
+    workbook = XLSX.read(buffer, { type: 'array', raw: true });
   } catch (error) {
     throw new Error(
       `Could not read spreadsheet "${file.name}": ${error instanceof Error ? error.message : 'unknown error'}`
@@ -199,7 +202,10 @@ export async function parseExcelSources(file: File): Promise<ExcelSource[]> {
   const buffer = await file.arrayBuffer();
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(buffer, { type: 'array' });
+    // raw: true keeps CSV date-like text (for example 11/9/2001) exactly as
+    // written. Without it SheetJS turns that cell into a Date and truncates
+    // the year to two digits.
+    workbook = XLSX.read(buffer, { type: 'array', raw: true });
   } catch (error) {
     throw new Error(
       `Could not read spreadsheet "${file.name}": ${error instanceof Error ? error.message : 'unknown error'}`

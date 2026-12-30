@@ -59,6 +59,13 @@ describe('excelService — parsing', () => {
     expect(data.rows).toHaveLength(2);
   });
 
+  it('keeps CSV date-like text exact', async () => {
+    const file = makeCsvFile('Name,DOB\nAsha,11/9/2001\nRavi,15/10/2000\n');
+    const data = await parseExcelFile(file);
+    expect(data.rows[0]?.values.DOB).toBe('11/9/2001');
+    expect(data.rows[1]?.values.DOB).toBe('15/10/2000');
+  });
+
   it('throws on empty sheets', async () => {
     const file = makeExcelFile([['Name']]);
     await expect(parseExcelFile(file)).rejects.toThrow('header row and at least one data row');

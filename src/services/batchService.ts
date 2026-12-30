@@ -22,7 +22,7 @@ import JSZip from 'jszip';
 import type { PsdProject, PsdDesign, SideType } from '@/types/psd';
 import { rowKey } from '@/types/data';
 import type { ExcelData, PhotoMatchResult, PhotoRecord } from '@/types/data';
-import { compositeDesign } from './psdCompositeService';
+import { compositeDesign, preflightDesignFonts } from './psdCompositeService';
 import { encodeCmykJpeg, encodeCmykPdf, encodeCmykPdfDoubleSided } from './cmykExportService';
 import { encodeCardForSheet, releaseCanvas } from './impositionService';
 import type { ImpositionSettings } from './impositionTypes';
@@ -215,6 +215,29 @@ export async function runBatch(
     callbacks.onProgress({ control: 'done', current: 0, total, etaSeconds: 0, errors });
     callbacks.onComplete(null);
     return;
+  }
+
+  // FONT PREFLIGHT (v0.7.8): fail once, before the first card, when a mapped
+  // placeholder's exact PSD face is missing. Never generate a whole batch in
+  // a silent fallback font.
+  for (const { side, design } of designs) {
+    const missing = await preflightDesignFonts(
+      design,
+      project.placeholders.filter((placeholder) => placeholder.side === side),
+      mappings
+    );
+    if (missing.length > 0) {
+      const detail = missing
+        .map((entry) => `"${entry.requestedName}" (${entry.style}) on "${entry.layerName}"`)
+        .join('; ');
+      errors.push({
+        rowIndex: -1,
+        message: `Required font face is not installed: ${detail}. Install it or upload the exact font file.`,
+      });
+      callbacks.onProgress({ control: 'done', current: 0, total, etaSeconds: 0, errors });
+      callbacks.onComplete(null);
+      return;
+    }
   }
 
   const extension = options.format === 'pdf' ? 'pdf' : 'jpg';

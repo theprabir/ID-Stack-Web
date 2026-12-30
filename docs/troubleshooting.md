@@ -116,40 +116,44 @@ fix, and check the linked section if you need the why.
 
 **Substituted text is in the wrong font (looks generic)**
 
-- The PSD embeds a PostScript font name; without that exact font, a fallback
-  is used. Open the **Fonts** panel (Step 1) and upload the font files
-  (`.ttf .otf .woff .woff2`) used in the design.
-- After uploading, fonts are matched by name automatically — including
-  PostScript aliases (e.g. `MyriadPro-Bold` matches "MyriadPro Bold").
-- Arial text works without uploads (an Arial-compatible font is bundled).
+- Since v0.7.8, ID Stack reads all installed Windows fonts automatically.
+  You do not need to upload a font that is already installed. If the exact
+  family and style cannot be found, data rendering stops with a clear message
+  instead of silently using a fallback.
+- The **Fonts** panel lists installed faces by their internal family name and
+  style. A file name such as `AOPBHU_B.TTF` is never shown as the font name.
+- If a font is missing, install it in Windows, then use the refresh button in
+  the Fonts panel. Upload is only a fallback for fonts that cannot be installed.
+- Arial text works with the bundled Arial-compatible faces.
 
 **Text is too large, italic, or mis-styled**
 
-- This was the subject of several fixes (v0.6.10's wrapped-sample guard).
-  Update to the latest version first (hard-refresh), then re-check.
-- If it persists, the likely trigger is an unusual text layer: mixed
-  per-character styles, a sample string Photoshop visually wrapped, or faux
-  bold/italic. Try simplifying the placeholder layer to a single style, and
-  make the sample text representative of real data length.
+- Update to v0.7.8 or newer. Font size, weight, italic, colour and alignment
+  now come directly from the PSD text engine data; pixel-based guesses no
+  longer override them.
+- For master families such as `AkrutiOriBhuban`, make sure both the Regular
+  and Bold font files are installed. The PSD's selected style decides which
+  face is used.
 
 **Long values are squashed or overflow the card**
 
-- Multi-line fields wrap within the design's text box and then compress
-  horizontally — but never below a 0.65 readability floor, so a very long
-  value may slightly overflow instead of becoming an illegible strip.
+- Values wider than the PSD text box compress horizontally only. Text height,
+  line spacing and baseline stay unchanged. There is no readability floor
+  (v0.7.8), so a very long value can become narrow.
+- Multi-line text wraps inside its explicit PSD text box first, then compresses
+  horizontally. Point text never auto-compresses; only PSD text boxes do.
   - Prefer shorter data, or widen the text box in the PSD,
   - or reduce the font size in the design.
-- Single-line fields compress aggressively (that's by design for fields like
-  names on one line).
 
 **Text position is slightly off**
 
-- Position comes from the PSD's own raster of the sample text. Make sure the
-  layer's original sample text is well-aligned in the design — substituted
-  values are anchored to where the sample was.
-- Descender-less samples ("ID", "SDE") use a metric-based baseline; if a
-  specific layer sits wrong, add a temporary descender to the sample text in
-  the PSD (e.g. "ID:") and re-upload.
+- Position comes from the PSD text engine origin and text box, not from the
+  sample raster. Make sure the original text layer is positioned correctly in
+  Photoshop; replaced text stays anchored to that authored position.
+- Design preview shows the untouched PSD rasters. Generated cards use the PSD
+  engine data for position, size, colour and style.
+- If a specific layer sits wrong, check its text-box alignment and origin in
+  the PSD, then re-upload.
 
 **Capitalisation differs from my data ("john smith" prints as "JOHN SMITH")**
 
@@ -257,14 +261,14 @@ fix, and check the linked section if you need the why.
   data folder (or resetting the app) loses them — re-upload once; it takes
   seconds.
 
-**Text still renders with a fallback after uploading**
+**A font is installed but the app reports it as missing**
 
-- The Fonts panel lists each font's registered **internal name** — compare
-  it with the layer's font in Photoshop (the file name is irrelevant).
-- Rendering waits for the font to finish loading (a `FontFace` guard
-  awaits `load()` + `document.fonts.check()` before drawing), so a fallback
-  means the PSD's font isn't uploaded yet — upload the exact font the PSD
-  references and regenerate. There is no more Arial flicker.
+- Open the **Fonts** panel and search for the internal family name shown in
+  the error. Compare the style (Regular, Bold, Italic) with Photoshop.
+- Use the refresh button after installing a font while the app is open.
+- If the font is not installed for this Windows user, upload the exact font
+  file as a fallback. The app reads the family and style from the file — the
+  file name does not matter.
 
 **Text uses the wrong font even though the right one is uploaded**
 
@@ -284,8 +288,8 @@ fix, and check the linked section if you need the why.
   string through unchanged (no conversion, no shaping), so it can only draw
   what the cell holds.
 - Check both halves of the pair: the placeholder's font in Photoshop must be
-  the legacy font, and that font's file must be uploaded (the Fonts panel
-  shows its internal name, e.g. `AKBALAN`). If the cell holds Unicode Odia
+  the legacy font, and that font must be installed (or uploaded as a fallback).
+  The Fonts panel shows its internal family and style. If the cell holds Unicode Odia
   but the layer uses a legacy font (or vice versa), the glyphs won't line
   up — fix the data or the placeholder font, not the app.
 - The exported PDF bakes the rendered card into the page, so once the

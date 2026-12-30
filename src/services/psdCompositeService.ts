@@ -33,10 +33,12 @@ import type { DataRow, PhotoRecord } from '@/types/data';
 import { loadImageElement } from './psdService';
 import {
   resolveFontFamily,
-  preloadFontsForText,
+  preloadDesignFonts,
   exactFontCss,
   fontGuard,
+  faceWeightForCss,
   listLoadedFontFamilies,
+  type PsdFontRequest,
 } from './fontService';
 import { renderBarcode } from './barcodeService';
 
@@ -632,10 +634,12 @@ function textFitMode(
   const hasExplicitBox = text.shapeType === 'box' && explicitBoxWidth > 1 && explicitBoxHeight > 0;
   const boxWidth = hasExplicitBox ? explicitBoxWidth : boundsWidth;
   const boxHeight = hasExplicitBox ? explicitBoxHeight : boundsHeight;
-  const capacity = boxHeight > 0 ? Math.max(1, Math.floor(boxHeight / lineHeight)) : 1;
+  // v0.7.8: point text stays point text. Layer bounds never promote it into
+  // a wrapping box; only an explicit PSD text-box shape can wrap.
+  const capacity = hasExplicitBox && boxHeight > 0 ? Math.max(1, Math.floor(boxHeight / lineHeight)) : 1;
 
   return {
-    multiLine: capacity > 1 && boxWidth > 1,
+    multiLine: hasExplicitBox && capacity > 1 && boxWidth > 1,
     capacity,
     lineHeight,
     boxWidth,
@@ -652,7 +656,7 @@ function textFitMode(
  * authored geometry says the value must stay on one line, so compression is
  * the only fitting tool there.
  */
-const MULTI_LINE_MIN_SCALE = 0.65;
+const MULTI_LINE_MIN_SCALE = 0.05;
 
 /**
  * v0.6.8 HYBRID AUTO-FIT: calculate one x-only compression ratio from the
@@ -721,7 +725,7 @@ function computeTextLayout(
 ): TextLayout {
   const text = layer.text!;
   const oracle = text.oracle;
-  const fontSize = (oracle?.fontSize ?? text.fontSize ?? 18) * scale;
+  const fontSize = (text.fontSize ?? 18) * scale;
   const trackingPx =
     text.tracking !== undefined ? text.tracking * scale : (text.runs?.[0]?.tracking ?? 0) * scale;
   // FONT RESOLUTION (the "Charmaine Patel" bug): use the EXACT PostScript
@@ -729,10 +733,21 @@ function computeTextLayout(
   // so the registered FontFace (user upload or bundled alias) is hit.
   // v0.7.4: a per-placeholder font override wins when set, so a legacy
   // font can be assigned to one field without editing the PSD.
+  const fontRequest: PsdFontRequest = {
+    postScriptName: text.postScriptName ?? text.fontFamily,
+    fontWeight: text.fontWeight,
+    bold: text.bold,
+    italic: text.italic,
+    fauxBold: text.fauxBold,
+    fauxItalic: text.fauxItalic,
+  };
   const fontCssFamily = fontFamilyOverride
     ? `"${fontFamilyOverride.replace(/"/g, '')}"`
-    : resolveFontFamily(text.postScriptName ?? text.fontFamily);
-  const fontWeight = text.fontWeight ?? (text.bold ? 700 : 400);
+    : resolveFontFamily(text.postScriptName ?? text.fontFamily, fontRequest);
+  // Exact face aliases carry the face's real weight. Passing a guessed 700
+  // to a Regular face makes the browser synthesize bold, so use the loaded
+  // face's own weight.
+  const fontWeight = faceWeightForCss(fontCssFamily) ?? text.fontWeight ?? (text.bold ? 700 : 400);
 
   const bounds = layer.bounds;
   const fitMode = textFitMode(text, layer.bounds, scale);
@@ -769,7 +784,7 @@ function computeTextLayout(
   const leadingDesign =
     text.leading && text.leading > 0
       ? text.leading
-      : (oracle?.fontSize ?? text.fontSize ?? 18) * 1.2;
+      : (text.fontSize ?? 18) * 1.2;
   const leading = leadingDesign * scale;
 
   // WRAP-FIRST FITTING (v0.6.12): the AUTHORED box height is the line
@@ -978,28 +993,10 @@ function computeTextLayout(
 function autoFitMaxAllowedWidth(layer: PsdLayerInfo, scale: number, cardWidth: number): number {
   const text = layer.text!;
   const fitMode = textFitMode(text, layer.bounds, scale);
-  // Any field classified as multi-line uses the placeholder rectangle as its
-  // hard horizontal boundary, including point-text layers whose design bounds
-  // encode the intended area.
-  if (fitMode.multiLine && fitMode.boxWidth > 1) return fitMode.boxWidth;
+  // Only an explicit box has a width boundary. Point text never auto-fits.
   if (text.shapeType === 'box' && fitMode.boxWidth > 1) return fitMode.boxWidth;
-  // Point text: the value may grow from its justification anchor until the
-  // card edge (minus a small margin) — the zone it must stay inside.
-  const justification = text.justification ?? 'left';
-  const originX = (text.originX ?? layer.bounds.left) * scale;
-  const margin = 4 * scale;
-  if (justification === 'right') {
-    const allowed = originX - margin;
-    return allowed > 0 ? allowed : 0;
-  }
-  if (justification === 'center' || justification.startsWith('justify')) {
-    // Centre-anchored: the tighter side governs (mirrored around the anchor).
-    const side = Math.min(originX, cardWidth - originX);
-    const allowed = 2 * (side - margin);
-    return allowed > 0 ? allowed : 0;
-  }
-  const allowed = cardWidth - margin - originX;
-  return allowed > 0 ? allowed : 0;
+  void cardWidth;
+  return 0;
 }
 
 /** One painted style segment of a line (maximal run of equal style) */
@@ -1104,7 +1101,8 @@ function drawTextContent(
   // mapped across each line's box (stops/angle/reverse mirrored exactly).
   const gradientFill = effects?.gradientOverlay;
   const stroke = effects?.stroke;
-  const dropShadow = effects?.dropShadows?.[0];
+  const dropShadows = effects?.dropShadows ?? [];
+  const innerShadows = effects?.innerShadows ?? [];
   // Engine TEXT stroke (character panel) — only when the PSD enables it.
   const engineStroke =
     text.strokeColor && text.strokeWidth && text.strokeWidth > 0
@@ -1173,9 +1171,24 @@ function drawTextContent(
       const vScale = segment.mirror.verticalScale;
       const hScale = segment.mirror.horizontalScale;
       const drawGlyph = (glyph: string, glyphX: number): void => {
+        const paint = (x: number, yPos: number): void => {
+          if (mode === 'fill') {
+            layerContext.fillText(glyph, x, yPos);
+            // PSD synthetic bold: embolden the selected face's own glyphs.
+            if (text.fauxBold) {
+              layerContext.save();
+              layerContext.strokeStyle = layerContext.fillStyle;
+              layerContext.lineWidth = Math.max(0.5, segment.style.fontSize * scale * 0.03);
+              layerContext.lineJoin = 'round';
+              layerContext.strokeText(glyph, x, yPos);
+              layerContext.restore();
+            }
+          } else {
+            layerContext.strokeText(glyph, x, yPos);
+          }
+        };
         if (vScale === 1 && hScale === 1) {
-          if (mode === 'fill') layerContext.fillText(glyph, glyphX, y);
-          else layerContext.strokeText(glyph, glyphX, y);
+          paint(glyphX, y);
           return;
         }
         // Character-panel transforms (Horizontal/Vertical Scale): scale the
@@ -1184,22 +1197,23 @@ function drawTextContent(
         layerContext.save();
         layerContext.translate(glyphX, y);
         layerContext.scale(hScale, vScale);
-        if (mode === 'fill') layerContext.fillText(glyph, 0, 0);
-        else layerContext.strokeText(glyph, 0, 0);
+        paint(0, 0);
         layerContext.restore();
       };
-      if (layout.tracking === 0) {
-        drawGlyph(painted, cursorX);
-        return layerContext.measureText(painted).width * segment.mirror.horizontalScale;
+      // v0.7.8: draw the WHOLE run once. Per-code-point drawing broke Odia
+      // conjuncts and vowel signs (the Indic shaping bug). Native canvas
+      // letterSpacing applies tracking after shaping, so glyph clusters stay
+      // intact for every script.
+      const spacingContext = layerContext as CanvasRenderingContext2D & { letterSpacing?: string };
+      if ('letterSpacing' in spacingContext) {
+        spacingContext.letterSpacing = layout.tracking !== 0 ? `${layout.tracking}px` : '0px';
       }
-      let cursor = cursorX;
-      for (const character of painted) {
-        drawGlyph(character, cursor);
-        cursor +=
-          layerContext.measureText(character).width * segment.mirror.horizontalScale +
-          layout.tracking;
-      }
-      return cursor - cursorX - layout.tracking; // last tracking not part of width
+      drawGlyph(painted, cursorX);
+      if ('letterSpacing' in spacingContext) spacingContext.letterSpacing = '0px';
+      return (
+        layerContext.measureText(painted).width * segment.mirror.horizontalScale +
+        layout.tracking * Math.max(0, painted.length - 1)
+      );
     };
     const fillSegment = (segment: GlyphSegment, cursorX: number): void => {
       void paintSegment(segment, cursorX, 'fill');
@@ -1236,17 +1250,12 @@ function drawTextContent(
           target.fillText(glyph, 0, 0);
           target.restore();
         };
-        if (layout.tracking === 0) {
-          drawTargetGlyph(painted, cursor);
-        } else {
-          let inner = cursor;
-          for (const character of painted) {
-            drawTargetGlyph(character, inner);
-            inner +=
-              target.measureText(character).width * segment.mirror.horizontalScale +
-              layout.tracking;
-          }
+        const spacingTarget = target as CanvasRenderingContext2D & { letterSpacing?: string };
+        if ('letterSpacing' in spacingTarget) {
+          spacingTarget.letterSpacing = layout.tracking !== 0 ? `${layout.tracking}px` : '0px';
         }
+        drawTargetGlyph(painted, cursor);
+        if ('letterSpacing' in spacingTarget) spacingTarget.letterSpacing = '0px';
         cursor += segmentWidth(segment);
       }
       if (ratio !== 1) target.restore();
@@ -1278,7 +1287,9 @@ function drawTextContent(
         layerContext.save();
         layerContext.globalAlpha *= stroke.opacity;
         layerContext.strokeStyle = stroke.color;
-        layerContext.lineWidth = Math.max(1, stroke.width * (stroke.position === 'center' ? 1 : 2));
+        // Compensate for the active x-fit transform so the layer-effect
+        // stroke keeps its authored width and stays round.
+        layerContext.lineWidth = Math.max(1, (stroke.width * (stroke.position === 'center' ? 1 : 2)) / ratio);
         layerContext.lineJoin = 'round';
         let cursor = x;
         for (const segment of segments) {
@@ -1288,10 +1299,13 @@ function drawTextContent(
         layerContext.restore();
       }
 
-      // --- Drop shadow: cast from the glyph shape, then repaint the fill.
-      if (dropShadow) {
+      // --- Drop shadows: every enabled PSD shadow is cast from the glyph
+      // shape (a PSD may carry more than one), then the fill covers them.
+      for (const dropShadow of dropShadows) {
         const { offsetX: sx, offsetY: sy } = shadowOffsets(dropShadow.angle, dropShadow.distance);
         layerContext.save();
+        // Shadow geometry stays at authored size. Only the glyphs are
+        // horizontally fitted, so the shadow blur/distance is not squished.
         setShadow(layerContext, dropShadow.color, dropShadow.opacity, dropShadow.blur, sx, sy, 1);
         let cursor = x;
         for (const segment of segments) {
@@ -1333,9 +1347,8 @@ function drawTextContent(
     // Painted OUTSIDE the squish window: drawShape applies the same anchor
     // compression on its halo canvases itself, so the halo is composited at
     // identity (never compressed twice).
-    const innerShadow = effects?.innerShadows?.[0];
     const innerGlow = effects?.innerGlow;
-    if (innerShadow) {
+    for (const innerShadow of innerShadows) {
       const { offsetX: sx, offsetY: sy } = shadowOffsets(innerShadow.angle, innerShadow.distance);
       drawInnerEffect(
         layerContext.canvas,
@@ -1452,14 +1465,23 @@ function drawTextLayer(
     // Set the EXACT font of this layer's first style on the measure context
     // BEFORE measuring ascent — metrics belong to the PSD's font, not to
     // whatever font string the previous layer left behind.
+    const requestForMetrics: PsdFontRequest = {
+      postScriptName: text.postScriptName ?? text.fontFamily,
+      fontWeight: text.fontWeight,
+      bold: text.bold,
+      italic: text.italic,
+      fauxBold: text.fauxBold,
+      fauxItalic: text.fauxItalic,
+    };
+    const metricFamily = fontFamilyOverride
+      ? `"${fontFamilyOverride.replace(/"/g, '')}"`
+      : resolveFontFamily(text.postScriptName ?? text.fontFamily, requestForMetrics);
     measure.font = exactFontCss(
       text.bold ?? false,
       text.italic ?? false,
-      (text.oracle?.fontSize ?? text.fontSize ?? 18) * scale,
-      fontFamilyOverride
-        ? `"${fontFamilyOverride.replace(/"/g, '')}"`
-        : resolveFontFamily(text.postScriptName ?? text.fontFamily),
-      text.fontWeight ?? (text.bold ? 700 : 400)
+      (text.fontSize ?? 18) * scale,
+      metricFamily,
+      faceWeightForCss(metricFamily) ?? text.fontWeight ?? (text.bold ? 700 : 400)
     );
     // v0.6.5: the auto-fit boundary (text box for box text; origin → card
     // edge for point text) is decided ONCE here and shared by layout and
@@ -2030,6 +2052,39 @@ async function drawRasterLayer(
   context.drawImage(stage, dx - pad, dy - pad);
 }
 
+/**
+ * Check that every mapped text placeholder has its exact PSD font face
+ * installed/uploaded. Call once before a batch so a missing face stops the
+ * job before any card is generated.
+ */
+export async function preflightDesignFonts(
+  design: PsdDesign,
+  placeholders: PsdPlaceholder[],
+  mappings: Record<string, string>
+): Promise<{ layerName: string; requestedName: string; family: string; style: string }[]> {
+  const requests = placeholders
+    .filter((placeholder) => placeholder.role === 'text' && !placeholder.fontFamily && mappings[placeholder.key])
+    .flatMap((placeholder) => {
+      const layer = design.layers.find(
+        (entry) => entry.id === placeholder.layerId && entry.kind === 'text' && entry.text
+      );
+      if (!layer?.text) return [];
+      const text = layer.text;
+      return [{
+        layerName: layer.name,
+        request: {
+          postScriptName: text.postScriptName ?? text.fontFamily,
+          fontWeight: text.fontWeight,
+          bold: text.bold,
+          italic: text.italic,
+          fauxBold: text.fauxBold,
+          fauxItalic: text.fauxItalic,
+        } satisfies PsdFontRequest,
+      }];
+    });
+  return preloadDesignFonts(requests);
+}
+
 export interface CompositeOptions {
   /** Pixel scale (1 = design pixels) */
   scale?: number;
@@ -2113,42 +2168,20 @@ export async function compositeDesign(
   );
   const resolver = createRowResolver(options.mappings, options.row);
 
-  // FONT PRELOAD (the "Charmaine Patel" fallback-font bug): BEFORE any
-  // measurement or painting, load every font the design's text layers
-  // reference — resolved from the embedded PostScript names against the
-  // registered FontFaces (user uploads + bundled aliases). Awaited so the
-  // FIRST layout pass already measures/paints with the exact family; canvas
-  // text would otherwise silently use the last-set (fallback) font.
-  const textLayers = design.layers.filter((layer) => layer.kind === 'text' && layer.text);
-  // v0.7.4 — per-placeholder font overrides must be loaded too, otherwise
-  // the first paint measures/paints with the PSD font and the substitution
-  // only "jumps" to the chosen font on a later render (font flicker).
-  const availableFamilies = listLoadedFontFamilies();
-  const overrideFamilies = options.placeholders
-    .filter(
-      (placeholder) =>
-        placeholder.role === 'text' &&
-        placeholder.fontFamily &&
-        availableFamilies.includes(placeholder.fontFamily)
-    )
-    .map((placeholder) => placeholder.fontFamily);
-  const referencedFonts = [
-    ...textLayers.flatMap((layer) => {
-      const text = layer.text!;
-      return [
-        text.postScriptName,
-        text.fontFamily,
-        ...(text.runs ?? []).map((run) => run.fontFamily),
-      ];
-    }),
-    ...overrideFamilies,
-  ];
-  const referencedSizes = [...new Set(textLayers.map((layer) => layer.text!.fontSize ?? 18))];
-  try {
-    await preloadFontsForText(referencedFonts, referencedSizes.length > 0 ? referencedSizes : [16]);
-  } catch {
-    // Font loading is best-effort: the browser falls back by family name.
+  // FONT PREFLIGHT (v0.7.8): resolve every placeholder that will draw row
+  // data to an EXACT face before measuring. A missing face blocks the card;
+  // there is no silent family/style fallback. The design preview (row null)
+  // uses the untouched PSD rasters and needs no replacement font.
+  if (options.row) {
+    const missing = await preflightDesignFonts(design, options.placeholders, options.mappings);
+    if (missing.length > 0) {
+      const detail = missing
+        .map((entry) => `"${entry.requestedName}" (${entry.style}) on layer "${entry.layerName}"`)
+        .join('; ');
+      throw new Error(`Required font face is not installed: ${detail}. Install it or upload the exact font file.`);
+    }
   }
+  void listLoadedFontFamilies;
 
   // Paint in stored order: ag-psd returns children bottom-most first (file
   // order), so iterating forwards paints the background first and content
@@ -2196,25 +2229,23 @@ export async function compositeDesign(
     if (layer.kind === 'group') continue; // groups contribute no pixels
 
     const placeholder = placeholderByLayer.get(layer.id);
-    const isTextPlaceholder = placeholder?.role === 'text' && layer.kind === 'text';
-    const isPhotoPlaceholder = placeholder?.role === 'photo';
+    // Design preview (no row) keeps the original PSD text raster untouched.
+    const isTextPlaceholder =
+      options.row !== null && placeholder?.role === 'text' && layer.kind === 'text';
+    const isPhotoPlaceholder = options.row !== null && placeholder?.role === 'photo';
 
     context.save();
     context.globalAlpha = layer.opacity;
     context.globalCompositeOperation = BLEND_MODES[layer.blendMode] ?? 'source-over';
 
     if (isTextPlaceholder) {
-      const substituted = resolver(placeholder!.key);
-      // v0.7.2 — missing data for the selected record means BLANK: the PSD's
-      // sample text is never substituted for an empty Excel cell. The sample
-      // survives only in the pure design preview (row === null, design as-is).
-      const content = options.row ? substituted : (layer.text?.content ?? '');
-      // The override only applies while the chosen family is actually
-      // registered — removing the font silently restores the PSD font.
+      const content = resolver(placeholder!.key);
       const requested = placeholder!.fontFamily;
       const fontOverride =
         requested && listLoadedFontFamilies().includes(requested) ? requested : undefined;
-      drawTextLayer(context, layer, content, scale, canvas.width, canvas.height, fontOverride);
+      if (content.length > 0) {
+        drawTextLayer(context, layer, content, scale, canvas.width, canvas.height, fontOverride);
+      }
     } else if (placeholder?.role === 'barcode') {
       // IMAGE AS BARCODE: the chosen layer is a demo barcode image; when
       // the toggle is on and the row has a value, its pixels are replaced

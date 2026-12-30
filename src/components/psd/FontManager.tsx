@@ -1,45 +1,50 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Type, Trash2, Loader2 } from 'lucide-react';
+import { Type, Trash2, Loader2, RefreshCw } from 'lucide-react';
 import {
   importFontFiles,
   removeFont,
   restoreFontsFromStorage,
-  listLoadedFontFamilies,
+  refreshInstalledFonts,
+  listCatalogFamilies,
+  installedFontCount,
   subscribeToFonts,
   isSupportedFontFile,
 } from '@/services/fontService';
 import { Button } from '@/components/ui';
 import { cn } from '@/lib/utils';
 
-/** Sync the component to the font registry (external store pattern) */
-function useFontFamilies(): string[] {
+/** Re-render when the font catalog or loaded faces change. */
+function useFontCatalogVersion(): number {
   const version = useSyncExternalStore(
     subscribeToFonts,
-    () => listLoadedFontFamilies().join('\u0000'),
+    () => listCatalogFamilies().map((entry) => `${entry.family}:${entry.faces.length}`).join('|'),
     () => ''
   );
-  void version;
-  return listLoadedFontFamilies();
+  return version.length;
 }
 
 /**
- * Font manager panel: upload .ttf/.otf/.woff/.woff2 files so placeholder and
- * static text render with the exact fonts used in the PSD. Fonts persist in
- * IndexedDB and reload automatically on startup.
+ * Font manager panel. Installed fonts are discovered automatically from
+ * Windows, so no upload is required. Rows show the font's internal family and
+ * style names — never the font file name. Upload is only a fallback.
  */
 export function FontManager(): JSX.Element {
-  const families = useFontFamilies();
+  useFontCatalogVersion();
+  const families = listCatalogFamilies();
   const [isRestoring, setIsRestoring] = useState(true);
   const [isImporting, setIsImporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [filter, setFilter] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void restoreFontsFromStorage().finally(() => {
-      if (!cancelled) setIsRestoring(false);
-    });
+    void restoreFontsFromStorage()
+      .then(() => refreshInstalledFonts(true))
+      .finally(() => {
+        if (!cancelled) setIsRestoring(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -54,7 +59,7 @@ export function FontManager(): JSX.Element {
       const imported = await importFontFiles(supported);
       const skipped = files.length - imported.length;
       const parts: string[] = [];
-      if (imported.length > 0) parts.push(`Loaded ${imported.join(', ')}`);
+      if (imported.length > 0) parts.push(`Loaded from device: ${imported.join(', ')}`);
       if (skipped > 0) parts.push(`${skipped} file(s) skipped (unsupported or invalid)`);
       setNotice(parts.join(' · ') || null);
     } finally {
@@ -68,6 +73,15 @@ export function FontManager(): JSX.Element {
     void handleFiles(event.dataTransfer.files);
   };
 
+  const needle = filter.trim().toLowerCase();
+  const visible = needle
+    ? families.filter(
+        (entry) =>
+          entry.family.toLowerCase().includes(needle) ||
+          entry.faces.some((face) => face.style.toLowerCase().includes(needle))
+      )
+    : families;
+
   return (
     <section
       className="rounded-lg border bg-surface-panel p-4 transition-colors duration-300"
@@ -78,12 +92,33 @@ export function FontManager(): JSX.Element {
         <h2 id="font-manager-title" className="text-sm font-semibold">
           Fonts
         </h2>
+        <span className="ml-auto text-[11px] text-muted-foreground">
+          {installedFontCount()} installed faces
+        </span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-6 w-6 p-0 text-muted-foreground"
+          onClick={() => void refreshInstalledFonts(true)}
+          aria-label="Refresh installed fonts"
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+        </Button>
       </div>
+
+      <input
+        type="search"
+        value={filter}
+        onChange={(event) => setFilter(event.target.value)}
+        placeholder="Search font name or style"
+        aria-label="Search installed fonts"
+        className="mb-2 w-full rounded-md border bg-surface-card px-2 py-1.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
 
       <div
         role="button"
         tabIndex={0}
-        aria-label="Upload font files or drop them here"
+        aria-label="Upload fallback font files or drop them here"
         onClick={() => inputRef.current?.click()}
         onKeyDown={(event) => {
           if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -97,7 +132,7 @@ export function FontManager(): JSX.Element {
         onDragLeave={() => setIsDragging(false)}
         onDrop={onDrop}
         className={cn(
-          'flex cursor-pointer flex-col items-center justify-center gap-1 rounded-md border-2 border-dashed p-4 text-center text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
+          'flex cursor-pointer flex-col items-center justify-center gap-1 rounded-md border-2 border-dashed p-3 text-center text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
           isDragging
             ? 'border-primary bg-primary/5'
             : 'border-border text-muted-foreground hover:border-primary/50 hover:bg-accent/5 hover:text-foreground'
@@ -108,13 +143,13 @@ export function FontManager(): JSX.Element {
         ) : (
           <Type className="h-4 w-4" aria-hidden="true" />
         )}
-        <span>Drop font files or click to browse</span>
-        <span className="text-[11px] text-muted-foreground">.ttf, .otf, .woff, .woff2</span>
+        <span>Optional: upload a missing font file</span>
+        <span className="text-[11px] text-muted-foreground">.ttf, .otf, .ttc, .woff, .woff2</span>
         <input
           ref={inputRef}
           type="file"
           multiple
-          accept=".ttf,.otf,.woff,.woff2"
+          accept=".ttf,.otf,.ttc,.otc,.woff,.woff2"
           className="hidden"
           onChange={(event) => {
             void handleFiles(event.target.files);
@@ -125,34 +160,53 @@ export function FontManager(): JSX.Element {
 
       {isRestoring ? (
         <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> Restoring fonts…
+          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> Reading installed fonts…
         </p>
-      ) : families.length > 0 ? (
-        <ul className="mt-2 space-y-1">
-          {families.map((family) => (
+      ) : visible.length > 0 ? (
+        <ul className="mt-2 max-h-56 space-y-1 overflow-y-auto pr-1">
+          {visible.slice(0, 200).map((entry) => (
             <li
-              key={family}
-              className="flex items-center justify-between rounded border bg-surface-card px-2 py-1.5 text-xs"
+              key={entry.family}
+              className="rounded border bg-surface-card px-2 py-1.5 text-xs"
             >
-              <span style={{ fontFamily: `"${family}"` }}>{family}</span>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
-                onClick={() => void removeFont(family)}
-                aria-label={`Remove font ${family}`}
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              </Button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium">{entry.family}</span>
+                {entry.faces.some((face) => face.source === 'uploaded') && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 w-6 shrink-0 p-0 text-muted-foreground hover:text-destructive"
+                    onClick={() => void removeFont(entry.family)}
+                    aria-label={`Remove uploaded font ${entry.family}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                )}
+              </div>
+              <div className="mt-0.5 flex flex-wrap gap-1 text-[11px] text-muted-foreground">
+                {entry.faces.map((face) => (
+                  <span
+                    key={`${face.style}-${face.weight}-${face.italic ? 'i' : 'n'}`}
+                    className="rounded bg-surface-panel px-1.5 py-0.5"
+                  >
+                    {face.style}
+                    {face.italic ? ' · Italic' : ''}
+                  </span>
+                ))}
+              </div>
             </li>
           ))}
         </ul>
       ) : (
-        !notice && (
-          <p className="mt-2 text-xs text-muted-foreground">
-            Text renders with browser fonts until the PSD's fonts are uploaded.
-          </p>
-        )
+        <p className="mt-2 text-xs text-muted-foreground">
+          {needle ? 'No font matches this search.' : 'No installed fonts were found.'}
+        </p>
+      )}
+
+      {visible.length > 200 && (
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          Showing 200 of {visible.length} families. Search to narrow the list.
+        </p>
       )}
 
       {notice && (

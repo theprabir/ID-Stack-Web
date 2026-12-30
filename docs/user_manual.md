@@ -217,21 +217,25 @@ Below it, four cards:
   before generating.
 
 **Fonts (right, below)**
-- If your design uses fonts you have as files, **drop them on the panel or click
-  to browse** (`.ttf .otf .woff .woff2`). Fonts persist on this PC and reload
-  automatically — you only do this once per machine.
-- Uploaded fonts are matched to the fonts embedded in the PSD by their
-  **internal name** (read from the font file itself), so a PSD asking for
-  `AKBALAN` matches `AKBALAN.ttf` even if the file was renamed. The Fonts
-  panel lists each font under its internal name.
+- Since v0.7.8, ID Stack finds all installed Windows fonts automatically,
+  including per-user fonts and faces inside `.ttc` collections. You do not
+  need to upload a font that is already installed.
+- Fonts are matched by their **internal family, style and PostScript name**,
+  never by file name. The Fonts panel shows installed faces by family and
+  style, for example `AkrutiOriBhuban — Normal` and `Bold`.
+- Bold, italic and regular are separate faces. The PSD's selected style picks
+  the exact face. If that face is missing, generation stops with a clear
+  message instead of silently substituting another font.
+- **Upload remains a fallback** for fonts that cannot be installed. Use the
+  **Refresh** button after installing a font in Windows. Uploaded fonts persist
+  on this PC and reload automatically.
 - **Legacy fonts (Akruti, Kruti Dev, …):** these map characters by code
   position, so the Excel column must already hold text encoded for that
-  font (as typed/exported in it). The app draws the string exactly as
-  stored — no Unicode conversion or shaping — so once the font is uploaded
-  and matched, Odia/Hindi glyphs appear exactly as in your source data.
-- If you skip this, text still renders using the closest available system
-  font (an Arial-compatible font is bundled, so Arial designs look right
-  out of the box).
+  font (as typed/exported in it). Draw each string as one shaped run so Odia
+  conjuncts and vowel signs stay correct. Do not convert the data to Unicode
+  for a legacy font.
+- Arial designs have bundled Arial-compatible faces and work without any
+  installed or uploaded font.
 
 **Continue** to Step 2 once at least one design *or* an Excel file is loaded.
 

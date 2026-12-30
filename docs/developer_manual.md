@@ -259,6 +259,7 @@ modules.
 | `reveal_path` | `explorer /select,<file>` (or opens the folder itself) for the "Open folder" buttons |
 | `set_batch_active` | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` while a batch runs |
 | `log_message` / `log_directory` / `read_log_files` | Frontend → log file bridge, log-folder path, and the (1.5 MB tail per file, `.log`/`.txt` only) log reader behind **Export diagnostics** |
+| `list_installed_fonts` / `read_installed_font` (v0.7.8) | DirectWrite catalog of installed faces (metadata only) and on-demand raw font bytes, restricted to catalog paths |
 | Logging | Always on: `tauri-plugin-log` → `logs/id-stack.log` in the app log dir, 2 MB cap with `KeepOne` rotation; stdout too in debug builds |
 | Window config | `additionalBrowserArgs` keeps the WebView2 defaults and adds `--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding`, so a minimized batch keeps its timers |
 | Capabilities | `core:window:allow-set-progress-bar` (taskbar progress), `core:app:allow-version`, `dialog:allow-save`, `fs:allow-write-file` |
@@ -359,36 +360,34 @@ The hard-won details live in code comments; this section is the map.
   origin (transform tx/ty), engine stroke (only when `strokeFlag`), and
   resolved per-run segments (`PsdTextRun[]`).
 
-### The style oracle (`textStyleOracle` + `inkScan`)
+### Engine-authoritative style (v0.7.8)
 
-At parse time, each single-line text layer's **original raster** is measured:
-ink box, mean colour, size calibration (sanity band 0.5×–1.6× the engine size,
-else engine wins), weight/slant matching (with an italic *veto* when the
-engine says upright), plus sample anchor offsets (ink-top→baseline,
-origin→ink-left). `compositeDesign` applies the oracle **verbatim** so
-substituted text sits exactly where Photoshop drew the sample. Wrapped
-samples (single-line strings Photoshop visually wrapped) refuse calibration
-(`rasterSpansMultipleLines` guard).
+PSD engine data supplies font face, size, colour, weight, italic, alignment,
+tracking, leading and effects. The old raster style oracle (ink size, weight,
+slant and colour guesses) is no longer applied to text layers. It is kept as
+diagnostic code only. The design preview (`row === null`) uses the untouched
+PSD rasters. See `docs/troubleshooting.md` for user-facing symptoms.
 
 ### Compositing (`psdCompositeService.compositeDesign`)
 
 - Layer canvases drawn in z-order with original opacity + blend mode
   (Photoshop → `GlobalCompositeOperation` map).
-- **Placeholders**: text re-drawn with row value in the layer's/oracle's
-  style; photos centre-cropped into layer bounds. Both keep the layer's
-  effects (drop/inner shadow, glows, stroke, colour/gradient overlay) and
-  masks.
+- **Placeholders**: text is re-drawn with the row value in the exact PSD
+  face and engine style; photos centre-cropped into layer bounds. Both keep
+  the layer's effects (drop/inner shadow, glows, stroke, colour/gradient
+  overlay) and masks. Mapped text preflights its exact face; a missing face
+  throws a clear error before painting.
 - **Mask semantics**: reveal-all (fully white) masks are no-ops; real masks
   threshold luminance ≥128 inside the mask rect, honouring
   `defaultColor` outside it.
-- **Text fitting (hybrid, v0.6.12):** box text wraps at the authored width
-  with the authored box height as the line budget; overflow is solved with
-  **x-only compression** (Horizontal Scale) that never drops below **0.65**
-  on multi-line fields (0.05 single-line), re-wrapping at the compressed
-  effective width so lines converge. Offscreen layer canvases grow to fit
-  (never clip at the sample's bounds).
+- **Text fitting (v0.7.8):** explicit PSD box text wraps within its authored
+  box and then applies one **x-only compression** ratio per layout. There is
+  no readability floor. Point text never auto-compresses. Font height,
+  leading and baseline never change. Whole text segments paint once using
+  native canvas `letterSpacing` for tracking, so Odia shaping survives.
 - **Substitution semantics:** engine style runs are positional over the
-  *sample* string; substituted values take the layer/oracle style wholesale.
+  *sample* string; substituted values take the layer's engine style. Faux
+  bold stroke and multiple shadows are preserved during horizontal fitting.
 
 ### CMYK PSD support
 
@@ -507,43 +506,53 @@ All geometry is in **PDF points** (`toPoints` per unit: mm/cm/in/pt).
 
 ## 12. Font system
 
-- **Registry**: `fontService` keeps `family → FontFace`; families are listed
-  in the FontManager panel (with live sample text) and removable.
-- **Persistence**: every upload is stored in IndexedDB and re-registered at
-  bootstrap (`bootstrapFonts` in `main.tsx` — *before* first render so canvas
-  measurement is correct on the first pass).
-- **Bundled faces**: Arimo (SIL OFL, Arial-metric) registered also under
-  `Arial`, `ArialMT`, `Arial-BoldMT`, … so un-fonted setups still render
-  Arial designs correctly.
-- **PSD matching**: `matchPsdFont` (exact normalised → base-family →
-  name-table PostScript alias) resolves embedded names like
-  `MyriadPro-Bold` to the user's uploaded family even when file/registration
-  names differ. Unmatched names fall back through a humanised candidate list
-  (`ArialNarrow` → "Arial Narrow" → "Arial") before generic sans-serif.
-- **Internal names**: uploads register under the names in the font's own
-  `name` table (PostScript, family and full names) — the file name is
-  irrelevant — and OpenType/CFF (`OTTO`) files are accepted. Each internal
-  name is also kept as a PostScript alias so a PSD's embedded PostScript
-  name resolves to the upload.
+- **Registry (v0.7.8)**: `fontService` stores one entry per FACE, not one per
+  family. Each face has its own CSS alias, real weight, italic flag, aliases
+  and source (`installed`, `uploaded` or `bundled`). The FontManager panel lists
+  internal family names and styles, never file names.
+- **Installed fonts**: `list_installed_fonts` (Rust/DirectWrite) enumerates
+  local faces, including per-user fonts and TTC collections. Metadata only is
+  sent to the webview. `read_installed_font` accepts only a path from that
+  cached catalog and returns raw font bytes on demand.
+- **Metadata**: `fontMetadata.ts` reads the font's own `name`, `OS/2` and
+  `head` tables for family, style, full name, PostScript name, weight, width
+  and italic. File names are never used as font identity. TTC faces are
+  extracted into standalone sfnt bytes for the browser `FontFace` API.
+- **Strict matching**: `matchFontFace` normalises names for lookup only. It
+  matches an exact internal alias, then uses the PSD's real selected style
+  and weight. A requested real Bold or Italic face must exist; a missing face
+  is returned to the caller and blocks data rendering. Synthetic PSD bold or
+  italic uses the selected regular base face. There is no fuzzy family or
+  generic-font fallback for missing PSD faces.
+- **Preload and preflight**: `preloadDesignFonts` loads every mapped text
+  placeholder's exact face before measurement. `preflightDesignFonts` runs
+  once at the start of `runBatch`, so a missing face stops the job before the
+  first card is generated.
+- **Persistence and fallback upload**: uploaded fonts are stored in IndexedDB
+  and re-registered at bootstrap (`bootstrapFonts` in `main.tsx`, before first
+  render). They are matched by the font's internal `name` table and remain an
+  optional fallback when a font cannot be installed. Bundled Arimo faces keep
+  Arial designs working offline.
 - **Per-placeholder override (v0.7.4)**: `PsdPlaceholder.fontFamily` (set from
   the Font dropdown in `PlaceholderControls`, optional) renders that one text
-  placeholder with the chosen uploaded family, bypassing the PSD's embedded
-  name. It is only honoured while the family is registered, so deleting the
-  font restores the automatic PSD matching; override families are added to
-  the `preloadFontsForText` set so the first paint is already correct.
-- **Legacy fonts (Akruti/Odia, Kruti Dev)**: cell strings are drawn exactly
-  as stored — no Unicode normalisation or shaping — so legacy-encoded
-  columns keep their character mapping. The font guard awaits
-  `FontFace.load()` + `document.fonts.check()` before every `fillText`, so
-  no fallback glyph is painted first (no flicker, no Arial flash).
+  placeholder with the chosen loaded family instead of the PSD font.
+- **Legacy fonts (Akruti/Odia, Kruti Dev)**: cell strings are drawn as stored
+  (no Unicode conversion), in one shaped run per text segment. The old
+  per-character painting path is gone because it broke conjuncts and vowel
+  signs. Tracking uses native canvas `letterSpacing` so shaping is preserved.
+  The font guard verifies the exact face is loaded before painting.
 - **PDF output**: `buildSheetsPdf` rasterises the composited card (the same
   canvas the preview shows) into CMYK images, so legacy glyphs are baked
   into the PDF and print correctly on any device. Vector PDF text (card
   numbers) embeds the raw uploaded font buffer via `embedFont` when the
   family matches, falling back to Helvetica otherwise.
-- **Preload**: `preloadFontsForText` awaits `document.fonts.load` for every
-  referenced family/size before measuring/painting — canvas uses the *last*
-  font string, so skipping this mis-wraps the first layout.
+- **Engine-authoritative text**: PSD engine data supplies font face, size,
+  colour, weight, italic, alignment and effects. Raster size/style guesses are
+  disabled. The design preview (`row === null`) uses untouched PSD rasters.
+- **Horizontal-only fitting**: explicit PSD text boxes wrap within their box
+  and compress only the x-axis when a line is wider than the box. There is no
+  readability floor. Point text never auto-compresses. Height and leading stay
+  fixed.
 - **Exact font shorthand**: `exactFontCss(bold, italic, sizePx, family,
   weight)` is the single source shared by measurement and painting.
 

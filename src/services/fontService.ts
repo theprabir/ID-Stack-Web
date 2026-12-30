@@ -1,14 +1,12 @@
 /**
- * In-browser font loading service (v0.4.2).
+ * Font catalog and face registry (v0.7.8).
  *
- * Lets placeholder AND static text render with the exact fonts authored in
- * the PSD:
- * - Users drag-drop / pick .ttf/.otf/.woff/.woff2 files.
- * - Files are loaded via the FontFace API and persisted in IndexedDB
- *   (offline-first, per AGENTS.md).
- * - PSD font names (PostScript names like "ArialMT") are matched against
- *   loaded families so the composite service can request the right family.
+ * Every style is a separate FACE (for example AkrutiOriBhuban Normal and
+ * AkrutiOriBhuban Bold). PSD font data is matched to an exact installed or
+ * uploaded face. A missing face is reported; the app never substitutes a
+ * different family or style by guessing.
  */
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
   saveFontRecord,
   deleteFontRecord,
@@ -16,89 +14,102 @@ import {
   type FontRecord,
 } from './storageService';
 import { logMessage } from './appLog';
+import { extractFontFace, parseFontMetadata, type ParsedFontMetadata } from './fontMetadata';
 import arimoRegularUrl from '@/assets/fonts/arimo-regular.ttf?url';
 import arimoBoldUrl from '@/assets/fonts/arimo-bold.ttf?url';
 import arimoItalicUrl from '@/assets/fonts/arimo-italic.ttf?url';
 import arimoBoldItalicUrl from '@/assets/fonts/arimo-bolditalic.ttf?url';
 
-/** Supported font file extensions */
-const FONT_EXTENSIONS = ['.ttf', '.otf', '.woff', '.woff2'];
+const FONT_EXTENSIONS = ['.ttf', '.otf', '.ttc', '.otc', '.woff', '.woff2'];
 
-/**
- * Font-face registry tracks every registered FontFace by family name,
- * its loading state, and its underlying ArrayBuffer. This enables the
- * Font Guard to verify a font is fully loaded before any canvas render.
- */
-export interface FontFaceRecord {
-  /** CSS family name registered with FontFace API */
+export type FontSource = 'installed' | 'uploaded' | 'bundled';
+
+/** One selectable font face */
+export interface FontFaceDescriptor {
+  id: string;
   family: string;
-  /** The FontFace instance */
+  style: string;
+  fullName: string;
+  postscriptName: string;
+  aliases: string[];
+  weight: number;
+  width: number;
+  italic: boolean;
+  source: FontSource;
+  filePath?: string;
+  faceIndex: number;
+  fileName?: string;
+}
+
+/** A PSD layer's font request */
+export interface PsdFontRequest {
+  postScriptName?: string;
+  fontWeight?: number;
+  bold?: boolean;
+  italic?: boolean;
+  fauxBold?: boolean;
+  fauxItalic?: boolean;
+}
+
+/** Result of resolving a PSD font request */
+export interface PsdFontMatch {
+  face?: FontFaceDescriptor;
+  missing?: { requestedName: string; family: string; style: string };
+}
+
+interface FontFaceRecord {
+  family: string;
   fontFace: FontFace;
-  /** Raw font binary buffer (for PDF embedding) */
   buffer: ArrayBuffer;
-  /** True when the font face has finished loading */
   loaded: boolean;
-  /** Resolution callback: called when font loading finishes */
-  onLoad?: (loaded: boolean) => void;
 }
 
-/** Registry of family → FontFaceRecord (so we don't double-load) */
-const loadedFamilies = new Map<string, FontFaceRecord>();
-
-/** Pending loaders: family → array of callbacks to notify when done */
-const fontLoadQueue: Record<string, ((loaded: boolean) => void)[]> = {};
-
-/**
- * Bundled Arial-metric-compatible font (Arimo, SIL OFL 1.1). Registered under
- * the real family names PSD files reference so `ArialMT`/`Arial` text renders
- * identically without any user upload.
- */
-const BUNDLED_FACES: { family: string; url: string; weight: string; style: string }[] = [
-  { family: 'Arimo', url: arimoRegularUrl, weight: '400', style: 'normal' },
-  { family: 'Arimo', url: arimoBoldUrl, weight: '700', style: 'normal' },
-  { family: 'Arimo', url: arimoItalicUrl, weight: '400', style: 'italic' },
-  { family: 'Arimo', url: arimoBoldItalicUrl, weight: '700', style: 'italic' },
-  { family: 'Arial', url: arimoRegularUrl, weight: '400', style: 'normal' },
-  { family: 'Arial', url: arimoBoldUrl, weight: '700', style: 'normal' },
-  { family: 'Arial', url: arimoItalicUrl, weight: '400', style: 'italic' },
-  { family: 'Arial', url: arimoBoldItalicUrl, weight: '700', style: 'italic' },
-  { family: 'ArialMT', url: arimoRegularUrl, weight: '400', style: 'normal' },
-  { family: 'ArialMT', url: arimoBoldUrl, weight: '700', style: 'normal' },
-  { family: 'Arial-BoldMT', url: arimoBoldUrl, weight: '700', style: 'normal' },
-  { family: 'Arial-ItalicMT', url: arimoItalicUrl, weight: '400', style: 'italic' },
-  { family: 'Arial-BoldItalicMT', url: arimoBoldItalicUrl, weight: '700', style: 'italic' },
-];/** True once the bundled fonts have been fetched and registered */
-let bundledFontsLoaded = false;
-
-/** A font available to the app (loaded into the document) */
-export interface LoadedFont {
-  /** Family name used in CSS `font-family` and canvas font strings */
+interface InstalledFontRecord {
+  path: string;
+  faceIndex: number;
   family: string;
-  /** Original file name */
-  fileName: string;
-  /** True when the font was auto-matched to a PSD layer font */
-  matchedPsdFonts: string[];
+  style: string;
+  fullName: string;
+  postscriptName: string;
+  weight: number;
+  stretch: number;
+  italic: boolean;
 }
 
-/**
- * PostScript name → registered family (e.g. "MyriadPro-Bold" → family the
- * user uploaded as "MyriadPro Bold"). Populated by preloadFontsForText so
- * resolveFontFamily can hit the EXACT font embedded in the PSD even when
- * the family name differs from the PostScript name.
- */
-const postScriptAliasFamilies = new Map<string, string>();
+interface BundledFace {
+  family: string;
+  style: string;
+  fullName: string;
+  postscriptName: string;
+  weight: number;
+  italic: boolean;
+  url: string;
+}
 
-/** Listener set notified whenever the font registry changes */
+const BUNDLED_FACES: BundledFace[] = [
+  { family: 'Arial', style: 'Regular', fullName: 'Arial', postscriptName: 'ArialMT', weight: 400, italic: false, url: arimoRegularUrl },
+  { family: 'Arial', style: 'Bold', fullName: 'Arial Bold', postscriptName: 'Arial-BoldMT', weight: 700, italic: false, url: arimoBoldUrl },
+  { family: 'Arial', style: 'Italic', fullName: 'Arial Italic', postscriptName: 'Arial-ItalicMT', weight: 400, italic: true, url: arimoItalicUrl },
+  { family: 'Arial', style: 'Bold Italic', fullName: 'Arial Bold Italic', postscriptName: 'Arial-BoldItalicMT', weight: 700, italic: true, url: arimoBoldItalicUrl },
+];
+
+const descriptors = new Map<string, FontFaceDescriptor>();
+const registeredFaces = new Map<string, FontFaceRecord>();
+const loadingFaces = new Map<string, Promise<boolean>>();
+const uploadedBuffers = new Map<string, ArrayBuffer>();
+const bundledUrls = new Map<string, string>();
 const listeners = new Set<() => void>();
-
-/** Subscribe to font-registry changes; returns an unsubscribe function */
-export function subscribeToFonts(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+let installedRecords: InstalledFontRecord[] = [];
+let catalogPromise: Promise<void> | null = null;
 
 function notify(): void {
   for (const listener of listeners) listener();
+}
+
+/** Subscribe to font catalog/load changes; returns an unsubscribe function */
+export function subscribeToFonts(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
 }
 
 /** True when the file looks like a font we can load */
@@ -108,254 +119,423 @@ export function isSupportedFontFile(file: File): boolean {
 }
 
 /**
- * Normalise a PostScript/PSD font name to a comparable key:
- * "ArialMT" → "arialmt", "Arial-BoldMT" → "arialboldmt".
+ * Normalise an internal font name for lookup only. Display names keep their
+ * original spelling and spacing.
  */
 export function normaliseFontName(name: string): string {
-  return name.toLowerCase().replace(/[\s\-_]/g, '');
+  return name.toLowerCase().replace(/[\s\-_.]/g, '');
 }
 
-/**
- * Strip PostScript style suffixes to compare base family names: "Arial-BoldMT" → "arial"
- */
+/** Base key retained for compatibility. Strict matching does not use it. */
 export function baseFamilyKeyOf(name: string): string {
   return normaliseFontName(
     name
-      .replace(
-        /-(Bold|Italic|Oblique|Regular|Light|Medium|Heavy|Black|Thin|Condensed|Extended).*$/i,
-        ''
-      )
+      .replace(/-(Bold|Italic|Oblique|Regular|Light|Medium|Heavy|Black|Thin|Condensed|Extended).*$/i, '')
       .replace(/(Bold|Italic|Oblique|Regular|Light|Medium|Heavy|Black|Thin)$/i, '')
       .replace(/MT$/i, '')
   );
 }
 
-/**
- * Humanise a PostScript font name into a display family name:
- * "ArialNarrow" → "Arial Narrow", "CopperplateGothic-Bold" →
- * "CopperplateGothic Bold" (dash → space + camelCase word splitting).
- * Style suffixes are handled separately by postScriptFallbackCss.
- */
-function humanizePostScriptName(name: string): string {
-  return name
-    .replace(/[-_]/g, ' ')
-    .replace(/MT$/i, '')
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/\s+/g, ' ')
-    .trim();
+function stableHash(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
 }
 
-/** Weight/slant lexemes CSS covers with font-weight/font-style — they must
- * NOT stay in the family name ("Arial Bold" resolves to nothing, "Arial"
- * at weight 700 is the actual font). "Roman"/"Book" are regular markers. */
-const POSTSCRIPT_WEIGHT_WORDS =
-  /\s*(Bold|Semibold|Demibold|Extrabold|Ultrabold|Black|Heavy|Light|Thin|Medium|Italic|Oblique|Regular|Roman|Book)$/i;
+function cssAliasFor(id: string): string {
+  return `IDStackFace_${stableHash(id)}`;
+}
 
-/** Width lexemes that DO change glyph widths — they stay in the family name
- * ("Arial Narrow" is a genuinely narrower font, not Arial styled narrow). */
-const POSTSCRIPT_WIDTH_WORDS =
-  /\s*(Narrow|Condensed|Cond|Compressed|Extended|Expanded)$/i;
+function addDescriptor(input: Omit<FontFaceDescriptor, 'aliases' | 'id'> & { id?: string; aliases?: string[] }): FontFaceDescriptor {
+  const aliases = new Set<string>(input.aliases ?? []);
+  aliases.add(input.family);
+  aliases.add(input.fullName);
+  aliases.add(input.postscriptName);
+  aliases.add(`${input.family} ${input.style}`);
+  aliases.add(`${input.family}${input.style}`);
+  const id = input.id ?? `${input.source}:${normaliseFontName(input.postscriptName)}:${input.weight}:${input.italic ? 'i' : 'n'}:${input.faceIndex}`;
+  const descriptor: FontFaceDescriptor = { ...input, id, aliases: [...aliases].filter(Boolean) };
+  descriptors.set(id, descriptor);
+  return descriptor;
+}
 
-/**
- * Build the CSS font-family FALLBACK LIST for a PostScript name that matched
- * no registered font (v0.6.9): a raw PostScript name like "ArialNarrow" or
- * "HelveticaNeue-Light" resolves to NOTHING in a browser (the old code
- * emitted it verbatim, so canvas text silently fell all the way back to
- * generic sans-serif and wrapped with the wrong metrics). The list instead
- * offers humanised, resolvable candidates first:
- *
- * 1. the style-stripped base WITH width words ("Arial Narrow" — the real
- *    narrower family when the OS has it),
- * 2. the width-stripped base ("Arial" — nearest metric approximation,
- *    typically the bundled Arimo alias),
- * 3. the humanised full name (as authored, minus the MT marker),
- * 4. the raw PostScript name (custom fonts registered under exactly it).
- *
- * Weight/slant never appears in any candidate — the canvas font string
- * already carries font-weight/font-style separately. Generic sans-serif
- * always comes last, as before.
- *
- * @param psdFontName - Raw PostScript name from the PSD (non-empty)
- * @returns CSS font-family list, quoted, sans-serif-terminated
- */
-function postScriptFallbackCss(psdFontName: string): string {
-  const humanised = humanizePostScriptName(psdFontName);
-  const candidates: string[] = [];
-  const push = (value: string): void => {
-    const clean = value.trim();
-    if (clean.length === 0) return;
-    if (candidates.some((existing) => existing.toLowerCase() === clean.toLowerCase())) return;
-    candidates.push(clean);
-  };
-  push(humanised.replace(POSTSCRIPT_WEIGHT_WORDS, '')); // 1. base + width words
-  push(humanised.replace(POSTSCRIPT_WIDTH_WORDS, '').replace(POSTSCRIPT_WEIGHT_WORDS, '')); // 2. bare base
-  push(humanised); // 3. full humanised name
-  push(psdFontName.replace(/"/g, '')); // 4. raw PostScript name
-  return `${candidates.map((family) => `"${family}"`).join(', ')}, sans-serif`;
+function addBundledDescriptors(): void {
+  for (const face of BUNDLED_FACES) {
+    const id = `bundled:${normaliseFontName(face.postscriptName)}`;
+    if (descriptors.has(id)) continue;
+    addDescriptor({
+      id,
+      family: face.family,
+      style: face.style,
+      fullName: face.fullName,
+      postscriptName: face.postscriptName,
+      weight: face.weight,
+      width: 5,
+      italic: face.italic,
+      source: 'bundled',
+      faceIndex: 0,
+    });
+    bundledUrls.set(id, face.url);
+  }
+}
+
+function descriptorFromInstalled(record: InstalledFontRecord): FontFaceDescriptor {
+  const id = `installed:${normaliseFontName(record.path)}:${record.faceIndex}:${normaliseFontName(record.postscriptName || record.fullName)}`;
+  return addDescriptor({
+    id,
+    family: record.family,
+    style: record.style || (record.weight >= 600 ? 'Bold' : 'Regular'),
+    fullName: record.fullName || `${record.family} ${record.style}`.trim(),
+    postscriptName: record.postscriptName || record.fullName || record.family,
+    weight: record.weight || 400,
+    width: record.stretch || 5,
+    italic: record.italic,
+    source: 'installed',
+    filePath: record.path,
+    faceIndex: record.faceIndex,
+  });
+}
+
+function descriptorFromParsed(
+  metadata: ParsedFontMetadata,
+  source: 'installed' | 'uploaded',
+  options: { path?: string; fileName?: string; id?: string }
+): FontFaceDescriptor {
+  return addDescriptor({
+    id: options.id,
+    family: metadata.family,
+    style: metadata.style,
+    fullName: metadata.fullName,
+    postscriptName: metadata.postscriptName,
+    aliases: metadata.aliases,
+    weight: metadata.weight,
+    width: metadata.width,
+    italic: metadata.italic,
+    source,
+    filePath: options.path,
+    fileName: options.fileName,
+    faceIndex: metadata.faceIndex,
+  });
 }
 
 /**
- * Match a PSD font name (e.g. "ArialMT") against a loaded family.
- * Exact normalised match first, then base-family match (so "Arial" covers
- * "ArialMT" and "Arial-BoldMT"), then PostScript aliases recorded when a
- * font's binary was inspected at registration time.
- *
- * @param psdFontName - Font name extracted from the PSD text style
- * @param loadedFamiliesList - Families currently registered in the app
- * @returns The matching family name, or null
+ * List every installed face through DirectWrite. This sees system fonts,
+ * per-user fonts and TTC faces without copying font bytes.
  */
-export function matchPsdFont(psdFontName: string, loadedFamiliesList: string[]): string | null {
-  if (!psdFontName) return null;
-  const target = normaliseFontName(psdFontName);
+export async function refreshInstalledFonts(force = false): Promise<void> {
+  if (!isTauri()) return;
+  if (catalogPromise && !force) return catalogPromise;
+  const run = (async (): Promise<void> => {
+    try {
+      const records = await invoke<InstalledFontRecord[]>('list_installed_fonts');
+      installedRecords = Array.isArray(records) ? records : [];
+      for (const record of installedRecords) descriptorFromInstalled(record);
+      notify();
+    } catch (error) {
+      logMessage(
+        'warn',
+        `Installed font catalog unavailable: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  })();
+  catalogPromise = run;
+  await run;
+  if (catalogPromise === run) catalogPromise = null;
+}
+
+function sourcePriority(source: FontSource): number {
+  return source === 'uploaded' ? 0 : source === 'installed' ? 1 : 2;
+}
+
+function styleDistance(face: FontFaceDescriptor, request: PsdFontRequest): number {
+  const wantsItalic = request.italic === true || request.fauxItalic === true;
+  const wantsBold = request.bold === true || request.fauxBold === true;
+  const targetWeight = wantsBold ? 700 : (request.fontWeight ?? 400);
+  let score = Math.abs(face.weight - targetWeight);
+  if (face.italic !== wantsItalic) score += 1000;
+  // A synthetic bold/italic flag means Photoshop emboldened the selected base
+  // face; prefer the regular face in that case, not a different Bold face.
+  if (request.fauxBold === true && face.weight >= 600) score += 5000;
+  if (request.fauxItalic === true && face.italic) score += 5000;
+  score += sourcePriority(face.source) * 10;
+  return score;
+}
+
+function matchByStrictAlias(request: PsdFontRequest): FontFaceDescriptor | null {
+  const name = (request.postScriptName ?? '').trim();
+  addBundledDescriptors();
+  if (!name) return null;
+  const target = normaliseFontName(name);
+  const candidates = [...descriptors.values()].filter((face) =>
+    face.aliases.some((alias) => normaliseFontName(alias) === target)
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort((left, right) => styleDistance(left, request) - styleDistance(right, request));
+  const best = candidates[0];
+  if (!best) return null;
+  // A real selected style must exist as a real face. Do not quietly use the
+  // Regular face when the PSD chose Bold, or an upright face when it chose
+  // Italic. Synthetic PSD bold/italic is different: it emboldens the selected
+  // base face, so the Regular face is correct there.
+  if (request.bold === true && request.fauxBold !== true && best.weight < 600) return null;
+  if (request.italic === true && request.fauxItalic !== true && !best.italic) return null;
+  return best;
+}
+
+/**
+ * Match a PSD font request to an exact face. Matching uses only internal font
+ * names and real style metadata. A family-only PSD name is resolved by the
+ * PSD's selected style (bold/italic/weight), never by the file name.
+ */
+export function matchFontFace(request: PsdFontRequest): FontFaceDescriptor | null {
+  return matchByStrictAlias(request);
+}
+
+/**
+ * PSD-name-only matcher retained for callers that have no style data.
+ * It never joins unrelated base families.
+ */
+export function matchPsdFont(psdName: string, loadedFamiliesList: string[] = []): string | null {
+  const face = matchFontFace({ postScriptName: psdName });
+  if (face) {
+    if (loadedFamiliesList.length === 0) return face.family;
+    const exact = loadedFamiliesList.find(
+      (family) => normaliseFontName(family) === normaliseFontName(face.family)
+    );
+    return exact ?? null;
+  }
+  const target = normaliseFontName(psdName);
   for (const family of loadedFamiliesList) {
     if (normaliseFontName(family) === target) return family;
   }
-  const base = baseFamilyKeyOf(psdFontName);
-  if (base.length > 0) {
-    for (const family of loadedFamiliesList) {
-      if (baseFamilyKeyOf(family) === base) return family;
-    }
-  }
-  // Exact PostScript alias registered by the preload step.
-  const alias = postScriptAliasFamilies.get(normaliseFontName(psdFontName));
-  if (alias && loadedFamiliesList.includes(alias)) return alias;
   return null;
 }
 
-/**
- * Load font file bytes into the document via the FontFace API.
- *
- * @param family - CSS family name to register under
- * @param buffer - Raw font file bytes
- * @returns True when the font was registered
- */
-export function registerFontFace(family: string, buffer: ArrayBuffer): FontFaceRecord {
-  // If already registered, return the existing record.
-  if (loadedFamilies.has(family)) return loadedFamilies.get(family)!;
-
-  const fontFace = new FontFace(family, buffer);
-  const record: FontFaceRecord = {
-    family,
-    fontFace,
-    buffer,
-    loaded: false,
-  };
-
-  // Track the record first so callbacks can find it.
-  loadedFamilies.set(family, record);
-
-  // Notify any queued waiters that loading has started.
-  const queue = fontLoadQueue[family];
-  if (queue) {
-    queue.forEach((cb) => cb(false));
-    delete fontLoadQueue[family];
+/** Resolve a PSD request to a face and make sure its FontFace is loaded. */
+export async function ensurePsdFont(request: PsdFontRequest): Promise<PsdFontMatch> {
+  let face = matchFontFace(request);
+  if (!face && isTauri()) {
+    // A font may have been installed after startup. Re-scan before failing.
+    await refreshInstalledFonts(true);
+    face = matchFontFace(request);
   }
+  if (!face) {
+    const requestedName = request.postScriptName?.trim() || 'Unknown font';
+    return {
+      missing: {
+        requestedName,
+        family: requestedName,
+        style: request.bold || request.fauxBold ? 'Bold' : request.italic || request.fauxItalic ? 'Italic' : 'Regular',
+      },
+    };
+  }
+  const loaded = await loadFace(face);
+  if (!loaded) {
+    return {
+      missing: {
+        requestedName: request.postScriptName?.trim() || face.fullName,
+        family: face.family,
+        style: face.style,
+      },
+    };
+  }
+  return { face };
+}
 
-  // Begin loading asynchronously. `FontFace.load()` resolves with the
-  // FontFace instance itself — not a boolean — so record success explicitly.
-  fontFace
-    .load()
-    .then((loadedFace) => {
-      record.loaded = true;
-      document.fonts.add(loadedFace);
-      loadedFamilies.set(family, record);
-      notify();
-      // Resolve all queued waiters.
-      const q = fontLoadQueue[family];
-      if (q) {
-        q.forEach((cb) => cb(true));
-        delete fontLoadQueue[family];
+async function fetchFontBuffer(descriptor: FontFaceDescriptor): Promise<ArrayBuffer | null> {
+  const uploaded = uploadedBuffers.get(descriptor.id);
+  if (uploaded) return uploaded;
+  if (descriptor.source === 'bundled') {
+    const url = bundledUrls.get(descriptor.id);
+    if (!url) return null;
+    const response = await fetch(url);
+    if (!response.ok) return null;
+    return (await response.arrayBuffer()) as ArrayBuffer;
+  }
+  if (descriptor.source === 'installed' && descriptor.filePath) {
+    const bytes = await invoke<ArrayBuffer | Uint8Array | number[]>('read_installed_font', {
+      path: descriptor.filePath,
+    });
+    if (bytes instanceof ArrayBuffer) return bytes;
+    const array = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return array.buffer.slice(array.byteOffset, array.byteOffset + array.byteLength) as ArrayBuffer;
+  }
+  return null;
+}
+
+async function loadFace(descriptor: FontFaceDescriptor): Promise<boolean> {
+  const existing = registeredFaces.get(descriptor.id);
+  if (existing?.loaded) return true;
+  const pending = loadingFaces.get(descriptor.id);
+  if (pending) return pending;
+  const task = (async (): Promise<boolean> => {
+    try {
+      // Unit-test / server environments have no FontFace API. The face is
+      // still resolvable so layout logic can be tested without a browser.
+      if (typeof FontFace === 'undefined' || typeof document === 'undefined' || !document.fonts) {
+        registeredFaces.set(descriptor.id, {
+          family: descriptor.family,
+          fontFace: {} as FontFace,
+          buffer: new ArrayBuffer(0),
+          loaded: true,
+        });
+        notify();
+        return true;
       }
-    })
-    .catch((error: unknown) => {
-      // Invalid font file — mark as not loaded, but say which one and why.
+      const fileBuffer = await fetchFontBuffer(descriptor);
+      if (!fileBuffer) return false;
+      const faceBuffer = extractFontFace(fileBuffer, descriptor.faceIndex);
+      const alias = cssAliasFor(descriptor.id);
+      const fontFace = new FontFace(alias, faceBuffer, {
+        weight: String(descriptor.weight),
+        style: descriptor.italic ? 'italic' : 'normal',
+      });
+      const loadedFace = await fontFace.load();
+      document.fonts.add(loadedFace);
+      registeredFaces.set(descriptor.id, {
+        family: descriptor.family,
+        fontFace: loadedFace,
+        buffer: fileBuffer,
+        loaded: true,
+      });
+      notify();
+      return true;
+    } catch (error) {
       logMessage(
         'warn',
-        `Font "${family}" failed to load: ${
+        `Font face "${descriptor.family} ${descriptor.style}" failed to load: ${
           error instanceof Error ? error.message : String(error)
         }`
       );
-      record.loaded = false;
-      loadedFamilies.set(family, record);
-      notify();
-      const q = fontLoadQueue[family];
-      if (q) {
-        q.forEach((cb) => cb(false));
-        delete fontLoadQueue[family];
-      }
-    });
-
-  // Add to load queue so callers can await readiness.
-  return record;
+      return false;
+    } finally {
+      loadingFaces.delete(descriptor.id);
+    }
+  })();
+  loadingFaces.set(descriptor.id, task);
+  return task;
 }
 
-/**
- * Import font files: load them into the document and persist to IndexedDB.
- *
- * @param files - Font files (.ttf/.otf/.woff/.woff2)
- * @returns Families successfully registered
- */ export async function importFontFiles(files: FileList | File[]): Promise<string[]> {
+/** Import font files as uploaded fallback faces. Names come from the file. */
+export async function importFontFiles(files: FileList | File[]): Promise<string[]> {
   const imported: string[] = [];
   for (const file of Array.from(files)) {
     if (!isSupportedFontFile(file)) continue;
-    const family = file.name.replace(/\.[^.]+$/, '');
-    const buffer = await file.arrayBuffer();
-    const record = registerFontFace(family, buffer);
-    // Wait for the FontFace to finish loading: alias registration and
-    // persistence must only happen once the binary has been validated.
-    // (Skipping here — as the old code did — left every fresh upload
-    // un-aliased and un-persisted, so PSD PostScript names never matched.)
-    if (!record.loaded) await waitForFontLoading(family);
-    if (!record.loaded) continue; // Invalid font file — skip it.
-    registerPostScriptAlias(family, buffer);
-    const fontRecord: FontRecord = {
-      name: family,
-      fileName: file.name,
-      buffer,
-      addedDate: new Date().toISOString(),
-    };
     try {
-      await saveFontRecord(fontRecord);
+      const buffer = await file.arrayBuffer();
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.woff') || lower.endsWith('.woff2')) {
+        logMessage('warn', `Uploaded WOFF font "${file.name}" cannot be read for metadata; use TTF/OTF.`);
+        continue;
+      }
+      const faceCount = Math.max(1, (() => {
+        try {
+          return new DataView(buffer).getUint32(8) && String.fromCharCode(...new Uint8Array(buffer, 0, 4)) === 'ttcf'
+            ? new DataView(buffer).getUint32(8)
+            : 1;
+        } catch {
+          return 1;
+        }
+      })());
+      for (let faceIndex = 0; faceIndex < faceCount; faceIndex += 1) {
+        const metadata = parseFontMetadata(buffer, faceIndex);
+        const descriptor = descriptorFromParsed(metadata, 'uploaded', {
+          fileName: file.name,
+          id: `uploaded:${normaliseFontName(metadata.postscriptName)}:${metadata.weight}:${metadata.italic ? 'i' : 'n'}:${faceIndex}`,
+        });
+        uploadedBuffers.set(descriptor.id, buffer);
+        const valid = await loadFace(descriptor);
+        if (!valid) continue;
+        try {
+          await saveFontRecord({ name: descriptor.id, fileName: file.name, buffer, addedDate: new Date().toISOString() });
+        } catch {
+          logMessage('warn', `Font "${descriptor.family}" is available for this session but was not saved.`);
+        }
+        imported.push(`${descriptor.family} ${descriptor.style}`.trim());
+      }
     } catch (error) {
-      // Persistence failure shouldn't block the in-session font, but the
-      // font will be gone after a restart — record that.
-      logMessage(
-        'warn',
-        `Font "${family}" was loaded but not saved for the next start: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      );
+      logMessage('warn', `Skipped font "${file.name}": ${error instanceof Error ? error.message : String(error)}`);
     }
-    imported.push(family);
   }
   notify();
   return imported;
 }
 
-/** Families currently registered in the document */
+/** Canonical loaded family names (used by hooks and legacy callers) */
 export function listLoadedFontFamilies(): string[] {
-  return [...loadedFamilies.keys()];
+  const families = new Set<string>();
+  for (const descriptor of descriptors.values()) {
+    if (registeredFaces.get(descriptor.id)?.loaded) families.add(descriptor.family);
+  }
+  return [...families].sort((left, right) => left.localeCompare(right));
 }
 
-/**
- * Registry lookup for a registered family — exposes the raw font binary
- * (the PDF exporter embeds uploaded fonts straight from this buffer) without
- * leaking the mutable Map itself.
- *
- * @param family - Exact registered family name
- * @returns The family's record, or undefined when not registered
- */
-export function getFontRecord(family: string): FontFaceRecord | undefined {
-  return loadedFamilies.get(family);
+/** Catalog grouped by font family for the Font Manager panel */
+export interface CatalogFamily {
+  family: string;
+  faces: { style: string; weight: number; italic: boolean; source: FontSource; loaded: boolean }[];
+}
+export function listCatalogFamilies(): CatalogFamily[] {
+  const grouped = new Map<string, CatalogFamily>();
+  for (const descriptor of descriptors.values()) {
+    const key = descriptor.family.toLowerCase();
+    const existing = grouped.get(key) ?? { family: descriptor.family, faces: [] };
+    if (!existing.faces.some((face) => face.style === descriptor.style && face.weight === descriptor.weight && face.italic === descriptor.italic)) {
+      existing.faces.push({
+        style: descriptor.style,
+        weight: descriptor.weight,
+        italic: descriptor.italic,
+        source: descriptor.source,
+        loaded: registeredFaces.get(descriptor.id)?.loaded === true,
+      });
+    }
+    // Prefer a non-bundled display spelling when the same family is installed.
+    if (descriptor.source !== 'bundled') existing.family = descriptor.family;
+    grouped.set(key, existing);
+  }
+  return [...grouped.values()].sort((left, right) => left.family.localeCompare(right.family));
 }
 
-/**
- * Restore all persisted fonts from IndexedDB into the document and register
- * the bundled Arial-compatible faces. Call once at app start (before any
- * previews render).
- */
+/** Look up the loaded record for one exact face descriptor */
+export function getFontRecord(faceId: string): FontFaceRecord | undefined {
+  return registeredFaces.get(faceId);
+}
+
+/** Resolve one descriptor by its CSS alias (registry internal). */
+export function faceWeightForCss(cssFamily: string): number | undefined {
+  const alias = cssFamily.split(',')[0]?.trim().replace(/^["']|["']$/g, '');
+  if (!alias) return undefined;
+  for (const descriptor of descriptors.values()) {
+    if (cssAliasFor(descriptor.id) === alias) return descriptor.weight;
+  }
+  return undefined;
+}
+
+/** Remove an uploaded font face from memory and persistent storage */
+export async function removeFont(value: string): Promise<void> {
+  for (const descriptor of [...descriptors.values()]) {
+    if (descriptor.source !== 'uploaded') continue;
+    if (descriptor.id !== value && descriptor.family !== value) continue;
+    const record = registeredFaces.get(descriptor.id);
+    if (record) document.fonts.delete(record.fontFace);
+    registeredFaces.delete(descriptor.id);
+    uploadedBuffers.delete(descriptor.id);
+    descriptors.delete(descriptor.id);
+    try {
+      await deleteFontRecord(descriptor.id);
+    } catch {
+      // The in-session removal already happened.
+    }
+  }
+  notify();
+}
+
+/** Restore uploaded fonts and bundled Arial-metric faces. */
 export async function restoreFontsFromStorage(): Promise<string[]> {
+  addBundledDescriptors();
   let records: FontRecord[] = [];
   try {
     records = await listFontRecords();
@@ -363,173 +543,76 @@ export async function restoreFontsFromStorage(): Promise<string[]> {
     records = [];
   }
   for (const record of records) {
-    registerFontFace(record.name, record.buffer);
-    registerPostScriptAlias(record.name, record.buffer);
-  }
-  await ensureBundledFonts();
-  return records.map((record) => record.name);
-}/**
- * Register the bundled Arimo faces (once per session). They are also aliased * under the `Arial`/`ArialMT` family names PSD files use, so text renders * with matching metrics even when the user never uploads a font.
- */
-export async function ensureBundledFonts(): Promise<void> {
-  if (bundledFontsLoaded) return;
-  bundledFontsLoaded = true;
-  for (const face of BUNDLED_FACES) {
     try {
-      const response = await fetch(face.url);
-      if (!response.ok) continue;
-      const buffer = await response.arrayBuffer();
-      const fontFace = new FontFace(face.family, buffer, {
-        weight: face.weight,
-        style: face.style,
+      const lower = record.fileName.toLowerCase();
+      if (lower.endsWith('.woff') || lower.endsWith('.woff2')) continue;
+      const metadata = parseFontMetadata(record.buffer, 0);
+      const descriptor = descriptorFromParsed(metadata, 'uploaded', {
+        fileName: record.fileName,
+        id: `uploaded:${normaliseFontName(metadata.postscriptName)}:${metadata.weight}:${metadata.italic ? 'i' : 'n'}:0`,
       });
-      await fontFace.load();
-      document.fonts.add(fontFace);
-      // One record per family (the map is family-keyed); keep the first
-      // face (regular weight) as the representative record.
-      if (!loadedFamilies.has(face.family)) {
-        loadedFamilies.set(face.family, {
-          family: face.family,
-          fontFace,
-          buffer,
-          loaded: true,
-        });
+      uploadedBuffers.set(descriptor.id, record.buffer);
+      // v0.7.8 migrates old records keyed by file stem/family to the exact
+      // face id. Without this, a removed upload could return on next launch
+      // under its old key.
+      if (record.name !== descriptor.id) {
+        try {
+          await saveFontRecord({ ...record, name: descriptor.id });
+          await deleteFontRecord(record.name);
+        } catch {
+          // Migration is best-effort; the font still works this session.
+        }
       }
     } catch {
-      // Bundled font failed (e.g. offline before precache) — the browser
-      // falls back to its installed Arial; no user action needed.
+      // A corrupt/old record is skipped; installed fonts remain available.
     }
   }
+  await ensureBundledFonts();
   notify();
+  return listLoadedFontFamilies();
 }
 
-
-/**
- * Delete a font: remove from the document and from IndexedDB.
- *
- * @param family - Family name to remove
- */
-export async function removeFont(family: string): Promise<void> {
-  const record = loadedFamilies.get(family);
-  if (record) {
-    document.fonts.delete(record.fontFace);
-    loadedFamilies.delete(family);
-  }
-  try {
-    await deleteFontRecord(family);
-  } catch {
-    // Ignore storage errors; the in-session removal already happened.
+/** Register the bundled Arial-compatible faces lazily as they are needed. */
+export async function ensureBundledFonts(): Promise<void> {
+  addBundledDescriptors();
+  // Load the four faces so Arial-only designs work before first paint.
+  for (const descriptor of descriptors.values()) {
+    if (descriptor.source === 'bundled') await loadFace(descriptor);
   }
   notify();
 }
 
-/**
- * Resolve the CSS font family string for a PSD font name: returns the
- * matched custom family (quoted) when available, otherwise the PSD name
- * itself so the browser can fall back to its own installed copy.
- *
- * @param psdFontName - Font name from the PSD (may be undefined)
- * @returns CSS font-family value (quoted where needed)
- */
-export function resolveFontFamily(psdFontName: string | undefined): string {
+/** Resolve a PSD font name (and optional style request) to a CSS family. */
+export function resolveFontFamily(psdFontName: string | undefined, request?: PsdFontRequest): string {
   if (!psdFontName) return 'sans-serif';
-  const matched = matchPsdFont(psdFontName, listLoadedFontFamilies());
-  if (matched) return `"${matched}"`;
-  // v0.6.9: fall back to a HUMANISED candidate list ("ArialNarrow" →
-  // "Arial Narrow", "Arial", …) so browser-installed fonts — and the
-  // bundled Arial-metric aliases — are actually hit before generic
-  // sans-serif. The raw PostScript name alone resolves to nothing.
-  return postScriptFallbackCss(psdFontName);
+  const face = matchFontFace({ ...(request ?? {}), postScriptName: psdFontName });
+  if (!face) return 'sans-serif';
+  return `"${cssAliasFor(face.id)}"`;
 }
 
-/**
- * FontGuard: ensures a FontFace is fully loaded before any canvas render.
- * Must be called before ctx.fillText() or ctx.strokeText() when using
- * custom/user-uploaded fonts. Prevents font flicker by waiting for the
- * FontFace to finish loading and falling back to the nearest available
- * font if the custom font fails to load.
- *
- * Accepts the CSS family value produced by `resolveFontFamily` — a quoted
- * family ("Akruti") or a candidate list ("Akruti", "Akruti X", sans-serif).
- * Only a REGISTERED custom font that is actively loading blocks rendering:
- * unknown families and failed loads return true so text still paints with
- * the browser's fallback instead of disappearing entirely.
- *
- * @param family - CSS family name to check (as returned by resolveFontFamily)
- * @returns True when it is safe to render with this family
- */
-export function fontGuard(family: string): boolean {
-  const candidate = family
-    .split(',')[0]
-    ?.replace(/^\s*["']+|["']+\s*$/g, '')
-    .trim();
-  if (!candidate) return true;
-  const record = loadedFamilies.get(candidate);
-  if (!record) return true; // Browser-managed family — safe to draw.
-  if (record.loaded) return true;
-  // Custom font registered but still loading — block this frame; the font
-  // registry notifies subscribers when it finishes so a re-render happens.
-  return record.fontFace.status === 'error';
+/** Resolve an exact face object to its registered CSS alias. */
+export function cssFamilyForFace(face: FontFaceDescriptor): string {
+  return `"${cssAliasFor(face.id)}"`;
 }
 
-/**
- * Wait for a FontFace to finish loading before proceeding with render.
- * Returns a promise that resolves when the font is loaded or rejects * after a timeout if the font never loads.
- *
- * @param family - CSS family name to wait for
- * @param timeoutMs - Maximum time to wait (default 5000ms)
- * @returns Promise resolving to true when font is loaded
- */
-export async function waitForFontLoading(family: string, timeoutMs = 5000): Promise<boolean> {
-  const record = loadedFamilies.get(family);
-  if (!record) {
-    // Font not registered yet — register it first.
-    return false;
+/** True when the exact face is loaded and safe to paint */
+export function fontGuard(cssFamily: string): boolean {
+  const alias = cssFamily.split(',')[0]?.trim().replace(/^["']|["']$/g, '');
+  if (!alias) return true;
+  for (const descriptor of descriptors.values()) {
+    if (cssAliasFor(descriptor.id) !== alias) continue;
+    return registeredFaces.get(descriptor.id)?.loaded === true;
   }
-  if (record.loaded) {
-    return true; // Already loaded.
-  }
-  // Wait for the load event with a timeout.
-  return new Promise((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      // Timeout — mark as not loaded and resolve false.
-      if (settled) return;
-      settled = true;
-      record.loaded = false;
-      notify();
-      resolve(false);
-    }, timeoutMs);
-    // Check periodically if the font loaded. `settled` stops the poll chain
-    // after either outcome so a timeout cannot leave it running forever.
-    const check = () => {
-      if (settled) return;
-      if (record.loaded) {
-        settled = true;
-        clearTimeout(timer);
-        notify();
-        resolve(true);
-      } else {
-        setTimeout(check, 50);
-      }
-    };
-    setTimeout(check, 50);
-  });
+  // A generic browser family (sans-serif) is not our managed face.
+  return true;
 }
 
-/**
- * Build the EXACT CSS font shorthand for one text run — the single source
- * of truth shared by measurement and painting (a mismatch silently
- * mis-centres text). Weight and style come from the PSD engine data, size
- * in px, family is the resolved match for the embedded PostScript name.
- *
- * @param bold - Engine bold (faux or name-derived)
- * @param italic - Engine italic (faux or name-derived)
- * @param sizePx - Font size in px
- * @param family - Resolved CSS font family
- * @param weight - Numeric CSS weight (default: bold ? 700 : 400)
- * @returns CSS font shorthand for canvas `font`
- */
+/** Wait for a registered face by CSS alias */
+export async function waitForFontLoading(_family: string, _timeoutMs = 5000): Promise<boolean> {
+  return fontGuard(_family);
+}
+
+/** Build the CSS font shorthand for a run. */
 export function exactFontCss(
   bold: boolean,
   italic: boolean,
@@ -540,28 +623,23 @@ export function exactFontCss(
   const style = italic ? 'italic ' : '';
   const resolvedWeight = weight ?? (bold ? 700 : 400);
   return `${style}${resolvedWeight} ${sizePx}px ${family}`;
-}/**
- * PRELOAD the exact fonts a design's text layers reference BEFORE any
- * canvas measurement or painting. Canvas text renders with the LAST set
- * font string; without an awaited `document.fonts.load` the first layout * pass measures (and often paints) with a fallback font, mis-wrapping and * mis-centering every placeholder until a re-render happens to be lucky.
- *
- * For every PostScript name embedded in the PSD this resolves the matching * registered family (uploaded font / bundled alias) and loads ALL faces of * it at the referenced sizes. Returns the set of families that could NOT be * resolved so the caller can surface a user-facing warning.
- *
- * @param postScriptNames - Every font name embedded in the parsed PSD
- * @param sizesPx - Font sizes referenced by the design (loading is per size)
- * @param boldItalicVariants - Style variants to load (default: regular+bold)
- * @returns Families referenced by the design but not available
- */
-/**
- * CSS font strings already loaded through {@link preloadFontsForText}.
- *
- * A batch composites hundreds of cards from one design, so the same faces and
- * sizes are requested every time. `document.fonts.load` is cheap once a face
- * is loaded, but the call itself is async and was issued ~18 times per card;
- * remembering the successful strings removes that per-card overhead.
- */
-const loadedFontCss = new Set<string>();
+}
 
+/** Load the exact faces referenced by PSD text layers. */
+export async function preloadDesignFonts(
+  requests: { layerName: string; request: PsdFontRequest }[]
+): Promise<{ layerName: string; requestedName: string; family: string; style: string }[]> {
+  const missing: { layerName: string; requestedName: string; family: string; style: string }[] = [];
+  for (const entry of requests) {
+    const match = await ensurePsdFont(entry.request);
+    if (match.missing) {
+      missing.push({ layerName: entry.layerName, ...match.missing });
+    }
+  }
+  return missing;
+}
+
+/** Legacy preload wrapper: exact aliases only, no fuzzy family matching. */
 export async function preloadFontsForText(
   postScriptNames: (string | undefined)[],
   sizesPx: number[] = [16],
@@ -570,101 +648,31 @@ export async function preloadFontsForText(
     { bold: true, italic: false },
   ]
 ): Promise<string[]> {
-  const uniqueNames = [...new Set(postScriptNames.filter((name): name is string => Boolean(name)))];
   const missing: string[] = [];
-  for (const name of uniqueNames) {
-    const matched = matchPsdFont(name, listLoadedFontFamilies());
-    if (!matched) {
-      missing.push(name);
-      continue;
-    }
+  void sizesPx;
+  for (const name of [...new Set(postScriptNames.filter((value): value is string => Boolean(value)))]) {
+    let found = false;
     for (const variant of boldItalicVariants) {
-      for (const size of sizesPx) {
-        const css = exactFontCss(variant.bold, variant.italic, size, `"${matched}"`);
-        if (loadedFontCss.has(css)) continue;
-        try {
-          await document.fonts.load(css, 'AgÜ0');
-          loadedFontCss.add(css);
-        } catch {
-          // Invalid font string / unsupported font — the browser falls back.
-        }
-      }
+      const match = await ensurePsdFont({ postScriptName: name, ...variant });
+      if (match.face) found = true;
     }
+    if (!found) missing.push(name);
   }
   return missing;
 }
 
-
-/**
- * Inspect a font binary's name table and record family aliases so any name
- * a PSD might reference resolves to the registered family — even when the
- * user's file name differs (e.g. the file says "AKBALAN.ttf" but the binary
- * is "AkrutiOriBalabadra-99Normal").
- *
- * All four PSD-relevant name IDs are registered:
- *  - 1  family name (what Photoshop often shows)
- *  - 4  full name
- *  - 6  PostScript name (what ag-psd exposes as font.name)
- *  - 16 typographic family
- *
- * @param family - Family the font was registered under
- * @param buffer - Raw font file bytes
- */
-export function registerPostScriptAlias(family: string, buffer: ArrayBuffer): void {
-  // The registration family itself always resolves.
-  postScriptAliasFamilies.set(normaliseFontName(family), family);
-  try {
-    const view = new DataView(buffer);
-    if (view.byteLength < 12) return;
-    const signature = view.getUint32(0);
-    // 0x00010000 = TrueType outlines, 'OTTO' = OpenType/CFF outlines.
-    // Both carry an identical `name` table (WOFF is compressed — skipped).
-    if (signature !== 0x00010000 && signature !== 0x4f54544f) return;
-    const tableCount = view.getUint16(4);
-    let nameOffset = -1;
-    for (let index = 0; index < tableCount; index += 1) {
-      const record = 12 + index * 16;
-      if (view.getUint32(record) === 0x6e616d65) {
-        // 'name'
-        nameOffset = view.getUint32(record + 8);
-        break;
-      }
-    }
-    if (nameOffset < 0) return; // No name table — the family alias above stands.
-    const count = view.getUint16(nameOffset + 2);
-    const stringOffset = nameOffset + view.getUint16(nameOffset + 4);
-    for (let index = 0; index < count; index += 1) {
-      const record = nameOffset + 6 + index * 12;
-      const platform = view.getUint16(record);
-      const nameId = view.getUint16(record + 6);
-      // Only the names a PSD text layer can reference (1/4/6/16).
-      if (nameId !== 1 && nameId !== 4 && nameId !== 6 && nameId !== 16) continue;
-      const length = view.getUint16(record + 8);
-      const offset = view.getUint16(record + 10);
-      const bytes = new Uint8Array(buffer, stringOffset + offset, length);
-      let decoded: string;
-      if (platform === 3 || platform === 0) {
-        // Windows/Unicode platforms store UTF-16BE.
-        decoded = new TextDecoder('utf-16be').decode(bytes);
-      } else {
-        decoded = String.fromCharCode(...bytes);
-      }
-      // Skip empty/garbled entries (e.g. lone U+0000 prefixes).
-      if (!decoded || decoded.includes('\u0000')) continue;
-      postScriptAliasFamilies.set(normaliseFontName(decoded), family);
-    }
-  } catch {
-    // Malformed name table — the family still resolves by name matching.
-  }
+/** Compatibility shim: font names are read from real bytes at registration. */
+export function registerPostScriptAlias(_family: string, _buffer: ArrayBuffer): void {
+  // v0.7.8 indexes aliases from the font's name table when it is loaded.
 }
 
-/**
- * Application bootstrap: restore persisted fonts + bundled Arial-compatible
- * faces BEFORE any card preview or batch render. Called from main.tsx so
- * the font registry is guaranteed ready regardless of which page mounts
- * first (the old code only restored fonts when the FontManager panel was
- * open — placeholder text rendered in fallback fonts on every other path).
- */
+/** Bootstrap: uploaded fallback faces, bundled Arial faces and installed catalog. */
 export async function bootstrapFonts(): Promise<void> {
   await restoreFontsFromStorage();
+  await refreshInstalledFonts();
+}
+
+/** Diagnostic catalog count (used by the Font Manager status line) */
+export function installedFontCount(): number {
+  return installedRecords.length;
 }

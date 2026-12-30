@@ -2,6 +2,31 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.8] - 2026-12-30
+
+### Fixed
+
+- **Installed fonts work without manual upload.** A DirectWrite catalog lists
+  every Windows font face, including per-user fonts and TTC collections. Font
+  bytes load only when a PSD needs that face.
+- **Font name, style and file name are separate.** Font Manager shows the
+  internal family and style, never the file name. Regular and Bold are separate
+  faces, so Akruti master families keep the style selected in the PSD.
+- **PSD properties are authoritative.** The pixel-derived size, weight and
+  colour guesses no longer override the PSD. Missing exact faces stop data
+  rendering instead of silently using a different font.
+- **Auto-fit changes width only.** No readability floor, no font-size shrink,
+  no extra lines. Point text never auto-compresses; the design preview uses the
+  untouched PSD rasters.
+- **Odia shaping is preserved with tracking.** Text runs paint once as shaped
+  runs; per-character painting (which broke conjuncts and vowel signs) is gone.
+- Text layers keep multiple drop shadows and inner shadows; layer-effect stroke
+  width and shadow geometry stay at authored size during horizontal fitting.
+- **CSV date-like text stays exact.** Values such as `11/9/2001` are no longer
+  parsed as dates and shortened to `11/9/01`.
+- Live-tested with `front - akruti.psd` and `employees - akruti.csv`: all four
+  Akruti faces load by exact internal name and 3 batch cards render correctly.
+
 ## [0.7.7] - 2026-11-27
 
 ### Changed
@@ -31,7 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   over all 2 672 800 bytes, and the worker JPEG matched the legacy pipeline byte
   for byte. Plates are advisory — a missing plate simply means a full transform.
 
-### Performance (measured, 2-core/4-thread laptop, 30 records, demo design)
+### Performance (measured, 2-core/4-thread CPU, 30 records, demo design)
 
 - Front only, imposed sheets: **6391 → 3054–3378 ms** warm (213 → ~102–113 ms/card,
   4.7 → 8.8–9.8 cards/s). Per card afterwards ~19–24 ms ICC (from 156 ms),
